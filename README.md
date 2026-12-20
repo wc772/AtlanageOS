@@ -4,7 +4,7 @@ AOS 0.15.0，x86-64 开发预览。使用 UEFI 启动，目标平台为 QEMU Q35
 
 ## 启动
 
-将发行镜像 `AOS-Live.iso` 挂载到虚拟光驱。虚拟机配置：Q35、OVMF、标准 VGA、256 MiB 内存。Live 模式使用内存盘，关机后数据清空。
+从 [Releases](https://github.com/wc772/AtlanageOS/releases/latest) 下载 `AtlanageOS-0.15.0-x86_64.zip`。解压后将 `AOS-Live.iso` 挂载到虚拟光驱。虚拟机配置：Q35、OVMF、标准 VGA、256 MiB 内存。Live 模式使用内存盘，关机后数据清空。
 
 从源码构建时，在项目根目录运行以下命令。源码压缩包解压后的根目录为 `AtlanageOS`。
 

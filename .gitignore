@@ -7,3 +7,7 @@ __pycache__/
 !/toolchain/atl_rt_boot.obj
 !/arch/x86_64/ap.asm
 !/user/ime/*.txt
+
+/发布包/
+/发布包.zip
+/AtlanageOS-*-x86_64.zip
