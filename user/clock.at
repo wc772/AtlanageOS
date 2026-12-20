@@ -1,0 +1,11 @@
+导入.文件("../runtime/user.at");
+
+// 时钟服务返回内核时钟值和请求序号。
+入口 不返回 声明 clock_main()->void {
+    如果(request(SYS_SELF,0,0)!=CLOCK_PID) terminate(1);
+    假如(真){
+        u64 sequence=receive(PULSE_PID);
+        u64 ticks=request(SYS_TICKS,0,0);
+        send(PULSE_PID,(ticks<<16)|(sequence&65535));
+    }
+};

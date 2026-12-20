@@ -1,0 +1,48 @@
+声明 serial_init()->void {
+    不安全 {
+        硬件.写端口8(0x3f9,0);
+        硬件.写端口8(0x3fb,0x80);
+        硬件.写端口8(0x3f8,1);
+        硬件.写端口8(0x3f9,0);
+        硬件.写端口8(0x3fb,3);
+        硬件.写端口8(0x3fa,7);
+        硬件.写端口8(0x3fc,3);
+    }
+};
+
+声明 serial_print(text:u8*)->void {
+    不安全 {
+        假如(*text!=0){
+            u32 tries=0;
+            假如((硬件.读端口8(0x3fd)&32)==0){
+                如果(++tries==65536) 返回;
+                硬件.暂停();
+            }
+            硬件.写端口8(0x3f8,*text);
+            text++;
+        }
+    }
+};
+
+声明 serial_hex(value:usize)->void {
+    u8 buf[19]=[48,120];
+    设 digits:u8* = 转换(u8*,"0123456789abcdef");
+    循环(u32 i=0;i<16;i++){
+        buf[17-i]=digits[value&15];
+        value=value>>4;
+    }
+    serial_print(buf);
+};
+
+不返回 声明 halt_cpu()->void {
+    不安全 {
+        硬件.关中断();
+        假如(真){硬件.停机();}
+    }
+};
+
+声明 serial_value(name:u8*,value:usize)->void {
+    serial_print(name);
+    serial_hex(value);
+    serial_print(转换(u8*,"\r\n"));
+};

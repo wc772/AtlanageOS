@@ -1,0 +1,39 @@
+紧凑 C结构 Descriptor {
+    limit:u16;
+    base:usize;
+};
+C结构 TrapFrame {
+    ip:u64;
+    cs:u64;
+    flags:u64;
+    sp:u64;
+    ss:u64;
+};
+
+中断 声明 timer(frame:TrapFrame*)->void {
+    内存.编译屏障();
+};
+中断 声明 fault(frame:TrapFrame*,code:u64)->void {
+    内存.编译屏障();
+};
+裸函数 声明 naked_return()->void {
+    汇编("ret");
+};
+
+// Only compiled and disassembled. Never call privileged instructions on the host.
+声明 registers(table:Descriptor*,page:p,data:u32*)->usize {
+    不安全 {
+        硬件.关中断();
+        硬件.装载GDT(table);
+        硬件.装载IDT(table);
+        硬件.写CR3(硬件.读CR3());
+        硬件.刷新页(page);
+        硬件.CPUID(0,0,data);
+        硬件.写端口8(0x3f8,硬件.读端口8(0x3fd));
+        硬件.开中断();
+        硬件.暂停();
+        汇编("nop");
+        硬件.停机();
+        返回 硬件.读取时钟();
+    }
+};

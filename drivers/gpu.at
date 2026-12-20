@@ -1,0 +1,111 @@
+// 第二显示头：VirtIO GPU 2D。只把内核持有的像素区交给设备，按损伤矩形提交。
+对齐(4096) u32 gpu_pixels[2073600];
+对齐(4096) Descriptor gpu_desc[32];
+对齐(4096) u8 gpu_avail[128];
+对齐(4096) u8 gpu_used[512];
+对齐(64) u8 gpu_packet[128];
+对齐(64) u8 gpu_reply[64];
+usize gpu_notify=0;
+u16 gpu_index=0;
+bool gpu_enabled=假;
+u32 gpu_w=0,gpu_h=0;
+
+声明 gpu_queue()->bool {
+    // PCI 厂商能力指定 common、notify 所在的 BAR 以及通知偏移倍率。
+    u32 cap=pci_read(11,52)&252,common=0xffffffff,notify=0xffffffff,multiple=0;
+    u32 cfg_bar=255,notify_bar=255;
+    循环(u32 i=0;i<48 && cap>=64 && cap<=240;i++){
+        u32 header=pci_read(11,cap);
+        如果((header&255)==9 && ((header>>16)&255)>=16){
+            u32 bar=pci_read(11,cap+4)&255,offset=pci_read(11,cap+8);
+            如果((header>>24)==1){common=offset;cfg_bar=bar;}
+            如果((header>>24)==2 && cap<=236){
+                notify=offset;notify_bar=bar;multiple=pci_read(11,cap+16);
+            }
+        }
+        cap=(header>>8)&252;
+    }
+    如果(cfg_bar>4 || cfg_bar!=notify_bar || common>16384-56 || notify>=16384) 返回 假;
+    u32 reg=16+cfg_bar*4,low=pci_read(11,reg);
+    usize base=low&0xfffffff0;
+    如果((low&6)==4) base|=usize(pci_read(11,reg+4))<<32;
+    usize mapped=storage_enable(11,0,base,16384);
+    如果(mapped==0) 返回 假;
+    设 cfg:u8* = 转换(u8*,mapped+common);
+    内存.易失写8(cfg+20,0);
+    u64 start=clock_ticks();
+    假如(内存.易失读8(cfg+20)!=0){如果(clock_ticks()-start>2000000000) 返回 假;}
+    内存.易失写8(cfg+20,1);内存.易失写8(cfg+20,3);
+    内存.易失写32(cfg,1);
+    如果((内存.易失读32(cfg+4)&1)==0) 返回 假;
+    内存.易失写32(cfg+8,0);内存.易失写32(cfg+12,0);
+    内存.易失写32(cfg+8,1);内存.易失写32(cfg+12,1);
+    内存.易失写8(cfg+20,11);
+    如果((内存.易失读8(cfg+20)&8)==0) 返回 假;
+    内存.易失写16(cfg+22,0);
+    如果(内存.易失读16(cfg+24)<32) 返回 假;
+    内存.易失写16(cfg+24,32);
+    usize offset=notify+usize(multiple)*内存.易失读16(cfg+30);
+    如果(offset>16382) 返回 假;
+    gpu_notify=mapped+offset;
+    内存.写16(gpu_avail,1);
+    内存.易失写64(cfg+32,usize(gpu_desc));
+    内存.易失写64(cfg+40,usize(gpu_avail));
+    内存.易失写64(cfg+48,usize(gpu_used));
+    内存.易失写16(cfg+28,1);
+    内存.易失写8(cfg+20,15);
+    返回 真;
+};
+声明 gpu_command(cmd:u32,size:u32)->bool {
+    内存.写32(gpu_packet,cmd);
+    内存.写32(gpu_reply,0);
+    gpu_desc[0].addr=usize(gpu_packet);gpu_desc[0].bytes=size;gpu_desc[0].flags=1;gpu_desc[0].next=1;
+    gpu_desc[1].addr=usize(gpu_reply);gpu_desc[1].bytes=64;gpu_desc[1].flags=2;
+    内存.屏障();
+    gpu_index=u16(gpu_index+1);
+    内存.易失写16(gpu_avail+2,gpu_index);
+    内存.屏障();内存.易失写16(转换(p,gpu_notify),0);
+    u64 start=clock_ticks();
+    假如(内存.易失读16(gpu_used+2)!=gpu_index){
+        如果(clock_ticks()-start>2000000000) 返回 假;
+        不安全 {硬件.暂停();}
+    }
+    内存.屏障();
+    如果(内存.读32(gpu_reply)!=0x1100){
+        serial_value(转换(u8*,"GPU:ERROR="),内存.读32(gpu_reply));返回 假;
+    }
+    内存.清零(gpu_packet,128);
+    返回 真;
+};
+声明 gpu_rect(x:u32,y:u32,w:u32,h:u32)->void {
+    内存.写32(gpu_packet+24,x);内存.写32(gpu_packet+28,y);
+    内存.写32(gpu_packet+32,w);内存.写32(gpu_packet+36,h);
+};
+声明 gpu_present(x:u32,y:u32,w:u32,h:u32)->void {
+    如果(!gpu_enabled) 返回;
+    gpu_rect(x,y,w,h);
+    内存.写64(gpu_packet+40,4*(gpu_w*y+x));内存.写32(gpu_packet+48,1);
+    如果(!gpu_command(0x105,56)){gpu_enabled=假;返回;}
+    gpu_rect(x,y,w,h);内存.写32(gpu_packet+40,1);
+    如果(!gpu_command(0x104,48)) gpu_enabled=假;
+};
+声明 gpu_clear()->void {
+    如果(!gpu_enabled) 返回;
+    内存.清零(gpu_pixels,gpu_w*gpu_h*4);
+    gpu_present(0,0,gpu_w,gpu_h);
+};
+声明 gpu_init()->void {
+    如果(pci_read(11,0)!=0x10501af4 || screen_w==0 || !gpu_queue()) 返回;
+    gpu_w=screen_w;gpu_h=screen_h;
+    内存.写32(gpu_packet+24,1);内存.写32(gpu_packet+28,2);
+    内存.写32(gpu_packet+32,gpu_w);内存.写32(gpu_packet+36,gpu_h);
+    如果(!gpu_command(0x101,40)) 返回;
+    内存.写32(gpu_packet+24,1);内存.写32(gpu_packet+28,1);
+    内存.写64(gpu_packet+32,usize(gpu_pixels));
+    内存.写32(gpu_packet+40,gpu_w*gpu_h*4);
+    如果(!gpu_command(0x106,48)) 返回;
+    gpu_rect(0,0,gpu_w,gpu_h);内存.写32(gpu_packet+44,1);
+    如果(!gpu_command(0x103,48)) 返回;
+    gpu_enabled=真;vga_modes=假;
+    serial_print(转换(u8*,"GPU:SCANOUT\r\n"));
+};

@@ -1,0 +1,414 @@
+易失 u64 samples=0;
+易失 u64 sampled_ticks=0;
+易失 bool after_fault=假;
+BrowserPage browser_job;
+bool browser_pending=假;
+u64 panel_epoch=1;
+声明 panel_call(op:usize,addr:usize,n:usize)->u64 {
+    如果(running->pid==WINDOW_PID){
+        如果(op==SYS_PANEL && addr==0) 返回 panel_epoch;
+        如果(op==SYS_PANEL && n>SERVICE_COUNT && n<=TASK_COUNT && user_buffer(addr,布局.大小(AppPanel),真)){
+            设 src:AppPanel* = &tasks[n-1].panel;
+            内存.复制(转换(p,addr),src,布局.大小(AppPanel));返回 0;
+        }
+        如果(op==SYS_ACTION && addr!=0){
+            循环(usize k=SERVICE_COUNT;k<TASK_COUNT;k++){
+                设 task:Process* = &tasks[k];
+                如果(task->panel.token!=addr) 继续;
+                如果(n==0) 返回 stop_process(k+1);
+                如果(n>task->panel.count || task->panel.items[n-1].kind!=1 || task->action!=0) 返回 CALL_ERROR;
+                task->action=n;返回 0;
+            }
+        }
+        返回 CALL_ERROR;
+    }
+    如果(op==SYS_ACTION){
+        u64 event=running->action;running->action=0;返回 event;
+    }
+    如果(!user_buffer(addr,布局.大小(AppPanel),假)) 返回 CALL_ERROR;
+    设 page:AppPanel* = 转换(AppPanel*,addr);
+    如果(page->count<1 || page->count>8) 返回 BAD_NAME;
+    循环(usize j=0;j<page->count;j++){
+        设 item:PanelItem* = &page->items[j];
+        如果(item->kind>1 || item->x>=360 || item->y>200 || item->width<24 ||
+           item->width>360-item->x || path_length(item->label)>=64) 返回 BAD_NAME;
+    }
+    内存.复制(&running->panel,page,布局.大小(AppPanel));
+    panel_epoch++;running->panel.token=panel_epoch;running->panel.slot=u32(running->pid);
+    running->action=0;
+    返回 0;
+};
+
+声明 browser_call(addr:usize,mode:usize)->u64 {
+    设 shell:Process* = &tasks[ASHELL_PID-1];
+    设 page:BrowserPage* = 转换(BrowserPage*,addr);
+    如果(mode==0 && running->pid==WINDOW_PID){
+        如果(browser_pending || shell->state!=WAIT_KEY || !user_buffer(addr,256,假)) 返回 CALL_ERROR;
+        内存.清零(&browser_job,布局.大小(BrowserPage));
+        内存.复制(browser_job.url,page->url,255);
+        browser_pending=真;
+        shell->context.rax=KEY_BROWSER;shell->state=READY;
+        返回 0;
+    }
+    如果(mode==1 && running->pid==WINDOW_PID){
+        如果(browser_pending) 返回 1;
+        如果(!user_buffer(addr,布局.大小(BrowserPage),真)) 返回 CALL_ERROR;
+        内存.复制(page,&browser_job,布局.大小(BrowserPage));返回 0;
+    }
+    如果(running->pid==ASHELL_PID && browser_pending){
+        如果(mode==2 && user_buffer(addr,256,真)){
+            内存.复制(page->url,browser_job.url,256);返回 0;
+        }
+        如果(mode==3 && user_buffer(addr,布局.大小(BrowserPage),假) && page->length<=TEXT_BYTES){
+            内存.复制(browser_job.text,page->text,page->length);
+            如果(page->link_count<=16){
+                browser_job.link_count=page->link_count;
+                内存.复制(browser_job.links[0],page->links[0],page->link_count*256);
+                循环(u32 j=0;j<page->link_count;j++){browser_job.links[j][255]=0;}
+            }
+            browser_job.length=page->length;browser_pending=假;返回 0;
+        }
+    }
+    返回 CALL_ERROR;
+};
+
+声明 peer_for(pid:usize)->Process* {
+    如果(pid==0 || pid>TASK_COUNT || pid==running->pid) 返回 空;
+    设 peer:Process* = &tasks[pid-1];
+    如果(peer->pid==0 || peer->state==EXITED || peer->state==FAULTED) 返回 空;
+    返回 peer;
+};
+
+声明 wake_peers(pid:usize)->void {
+    如果(pid==ASHELL_PID) console_reply(CALL_ERROR);
+    如果(tasks[pid-1].parent==ASHELL_PID && tasks[ASHELL_PID-1].state==WAIT_CHILD){
+        tasks[ASHELL_PID-1].context.rax=tasks[pid-1].status;
+        tasks[ASHELL_PID-1].state=READY;
+    }
+    循环(usize i=0;i<TASK_COUNT;i++){
+        设 peer:Process* = &tasks[i];
+        如果(peer->state==WAIT_MESSAGE && peer->wait_for==pid){
+            peer->context.rax=CALL_ERROR;
+            peer->state=READY;
+        }
+    }
+};
+
+声明 stop_process(pid:usize)->u64 {
+    如果(pid<=SERVICE_COUNT || pid>TASK_COUNT) 返回 ACCESS_DENIED;
+    设 t:Process* = &tasks[pid-1];
+    如果(t->root==0 || t->owner!=0) 返回 NOT_FOUND;
+    t->status=130;t->state=EXITED;
+    wake_peers(pid);
+    usize before=free_count;
+    如果(!release_task(t)) 返回 CALL_ERROR;
+    serial_value(转换(u8*,"AOS:RECLAIMED="),free_count-before);
+    返回 0;
+};
+
+声明 post_message(pid:usize,value:u64)->u64 {
+    设 peer:Process* = peer_for(pid);
+    如果(peer==空 || value==CALL_ERROR) 返回 CALL_ERROR;
+    如果(peer->state==WAIT_MESSAGE && peer->wait_for==running->pid){
+        peer->context.rax=value;
+        peer->received++;
+        peer->state=READY;
+    } 又如果(peer->sender==0){
+        peer->message=value;
+        peer->sender=running->pid;
+    } 否则 {返回 CALL_ERROR;}
+    返回 0;
+};
+
+// 单核中断门内，当前进程的 CR3 在复制期间保持不变。逐页检查用户映射及写权限，
+// 先比较长度再做加法，拒绝跨越保护页、非用户区或只读目标的缓冲区。
+声明 user_buffer(addr:usize,bytes:usize,write:bool)->bool {
+    如果(addr<USER_BASE || addr>=USER_TOP || bytes==0 || bytes>USER_TOP-addr) 返回 假;
+    usize mask=5;
+    如果(write) mask=7;
+    usize end=(addr-USER_BASE+bytes-1)/PAGE_BYTES;
+    循环(usize i=(addr-USER_BASE)/PAGE_BYTES;i<=end;i++){
+        如果((*user_leaf(running,i)&mask)!=mask) 返回 假;
+    }
+    返回 真;
+};
+
+声明 shell_call(op:usize,addr:usize,n:usize)->u64 {
+    设 ptr:u8* = 转换(u8*,addr);
+    如果(op==SYS_PRINT){
+        如果(n>TEXT_BYTES || !user_buffer(addr,n,假)) 返回 CALL_ERROR;
+        console_append(ptr,n);
+        console_dirty=真;
+        返回 n;
+    }
+    返回 storage_call(op,addr,n);
+};
+
+声明 storage_call(op:usize,addr:usize,n:usize)->u64 {
+    设 ptr:u8* = 转换(u8*,addr);
+    如果(op==SYS_STORAGE && user_buffer(addr,布局.大小(StorageInfo),真)){
+        StorageInfo info;
+        info.limit=MAX_FILE_BYTES;info.slots=FS_SLOTS;info.version=2;
+        info.generation=documents.generation;
+        循环(usize j=0;j<FS_SLOTS;j++){
+            如果(documents.files[j].name[0]!=0){info.used++;info.bytes+=documents.files[j].bytes;}
+        }
+        内存.复制(ptr,&info,布局.大小(StorageInfo));
+        返回 0;
+    }
+    如果(op==SYS_LIST){
+        如果(n>=FS_SLOTS || !user_buffer(addr,NAME_BYTES,真)) 返回 CALL_ERROR;
+        设 f:Entry* = &documents.files[n];
+        如果(f->name[0]==0 || !can_read(f) || (f->flags&IN_BIN)!=0) 返回 0;
+        内存.复制(ptr,f->name,NAME_BYTES);
+        返回 1;
+    }
+    如果(op==SYS_DIRECTORY && user_buffer(addr,布局.大小(FileList),真)){
+        设 list:FileList* = 转换(FileList*,addr);
+        内存.清零(list,布局.大小(FileList));
+        循环(usize i=0;i<FS_SLOTS;i++){
+            设 f:Entry* = &documents.files[i];
+            如果(!can_read(f)) 继续;
+            内存.复制(list->items[i].name,f->name,NAME_BYTES);
+            list->items[i].bytes=f->bytes;
+            list->items[i].flags=f->flags;
+            list->items[i].owner=f->owner;
+            list->items[i].deleted=(f->flags>>3)&1;
+        }
+        返回 0;
+    }
+    如果(op==SYS_RECYCLE && n<=1 && user_buffer(addr,NAME_BYTES,假)) 返回 recycle(ptr,n==1);
+    如果(op==SYS_FILE_OP && user_buffer(addr,布局.大小(FileOperation),假))
+        返回 file_operation(转换(FileOperation*,addr),n);
+    如果(op==SYS_STREAM && user_buffer(addr,布局.大小(FileStream),假)){
+        FileStream stream;
+        内存.复制(&stream,ptr,布局.大小(FileStream));
+        如果(n>3 || stream.length>MAX_FILE_BYTES || stream.offset>MAX_FILE_BYTES-stream.length ||
+           !user_buffer(stream.addr,stream.length,n==0)) 返回 CALL_ERROR;
+        如果(n==3 && stream.offset==0) 返回 store(stream.name,转换(u8*,stream.addr),stream.length,真,PRIVATE_FILE);
+        如果(n==1 && stream.offset==0) 返回 store(stream.name,转换(u8*,stream.addr),stream.length,假,0);
+        usize size=fetch(stream.name,MAX_FILE_BYTES);
+        如果(size>MAX_FILE_BYTES) 返回 size;
+        如果(n==2){
+            如果(stream.length>MAX_FILE_BYTES-size) 返回 LIMIT_EXCEEDED;
+            内存.复制(transfer+size,转换(p,stream.addr),stream.length);
+            返回 store(stream.name,transfer,size+stream.length,假,0);
+        }
+        如果(n!=0 || stream.offset>size) 返回 CALL_ERROR;
+        如果(stream.length>size-stream.offset) stream.length=u32(size-stream.offset);
+        内存.复制(转换(p,stream.addr),transfer+stream.offset,stream.length);
+        返回 stream.length;
+    }
+    如果(op!=SYS_READ && op!=SYS_WRITE) 返回 CALL_ERROR;
+    如果(!user_buffer(addr,布局.大小(TextFile),op==SYS_READ)) 返回 CALL_ERROR;
+    如果(op==SYS_READ){
+        u64 bytes=fetch(ptr,TEXT_BYTES);
+        如果(bytes<=TEXT_BYTES){
+            内存.复制(ptr+NAME_BYTES,transfer,bytes);
+            serial_value(转换(u8*,"AOS:FILE_READ="),bytes);
+        }
+        返回 bytes;
+    }
+    如果(n>TEXT_BYTES) 返回 CALL_ERROR;
+    u64 result=store(ptr,ptr+NAME_BYTES,n,假,0);
+    如果(result==n) serial_value(转换(u8*,"AOS:FILE_WRITE="),n);
+    返回 result;
+};
+
+// 桌面只能取得值快照。所有用户地址先按实际写入的结构大小验证。
+声明 desktop_query(op:usize,addr:usize,n:usize)->u64 {
+    如果(op==SYS_CAPTURE && user_buffer(addr,布局.大小(FileStream),假)){
+        设 img:FileStream* = 转换(FileStream*,addr);
+        如果(img->length<=MAX_FILE_BYTES && user_buffer(img->addr,img->length,假))
+            返回 store(img->name,转换(u8*,img->addr),img->length,真,PRIVATE_FILE);
+    }
+    如果(op==SYS_RTC) 返回 rtc_minutes();
+    如果(op==SYS_DATE) 返回 rtc_date();
+    如果(op==SYS_SETTINGS && n<=1 && user_buffer(addr,124,n==0)){
+        如果(n==0){内存.复制(转换(p,addr),documents.settings+4,124);返回 0;}
+        stage_data();
+        内存.复制(pending.settings+4,转换(p,addr),124);
+        返回 commit_data();
+    }
+    如果(op==SYS_ASSET && user_buffer(addr,SECTOR_BYTES,真))
+        返回 read_asset(n,转换(u8*,addr));
+    如果(op==SYS_PREFERENCES && n<=1 && user_buffer(addr,PREF_BYTES,n==0)){
+        如果(n==1) 返回 save_preferences(转换(u8*,addr));
+        内存.复制(转换(p,addr),documents.preferences,PREF_BYTES);
+        返回 0;
+    }
+    如果(op==SYS_SYSTEM && user_buffer(addr,布局.大小(SystemInfo),真)){
+        SystemInfo info;
+        info.ticks=system_ticks;
+        info.free_pages=free_count;
+        info.width=display_width;
+        info.height=display_height;
+        循环(usize i=0;i<TASK_COUNT;i++){
+            设 task:Process* = &tasks[i];
+            设 row:TaskInfo* = &info.items[i];
+            如果(task->pid==0) 继续;
+            循环(usize j=0;j<23 && task->image[j]!=0;j++){
+                row->name[j]=task->image[j];
+            }
+            row->pid=u32(task->pid);
+            row->state=task->state;
+            row->pages=task->pages;
+            row->slices=task->slices;
+            row->received=task->received;
+        }
+        内存.复制(转换(p,addr),&info,布局.大小(SystemInfo));
+        返回 0;
+    }
+    如果(op==SYS_CONSOLE && user_buffer(addr,布局.大小(TerminalView),真)){
+        设 dst:TerminalView* = 转换(TerminalView*,addr);
+        dst->row=pen_y;
+        dst->column=pen_x;
+        如果(n==1) dst->column=(caret_row<<16)|caret_col;
+        内存.复制(&dst->lines[0][0],&console_lines[0][0],布局.大小(u16[64][121]));
+        返回 0;
+    }
+    返回 storage_call(op,addr,n);
+};
+
+声明 console_reply(result:u64)->void {
+    设 gui:Process* = &tasks[WINDOW_PID-1];
+    如果(gui->state==WAIT_CONSOLE){
+        gui->context.rax=result;
+        gui->state=READY;
+    }
+};
+
+声明 system_call(frame:Trap*)->void {
+    // 校验处理器实际使用的地址空间和 TSS 切栈结果，再解释用户参数。
+    usize top=usize(&task_stacks[running->pid-1][0])+KSTACK_SIZE;
+    不安全 {
+        如果(硬件.读CR3()!=running->root || frame->cs!=USER_CS || frame->ss!=USER_SS ||
+           usize(frame)+布局.大小(Trap)!=top){
+            serial_print(转换(u8*,"AOS:KERNEL_FAILED:USER_CONTEXT\r\n"));
+            halt_cpu();
+        }
+    }
+    usize op=frame->rcx,a=frame->rdx,b=frame->r8;
+    frame->rax=CALL_ERROR;
+    如果(op==SYS_SELF){
+        frame->rax=running->pid;
+    } 又如果(op==SYS_TICKS){
+        frame->rax=system_ticks;
+    } 又如果(op==SYS_PREEMPTIONS){
+        frame->rax=running->preemptions;
+    } 又如果(op==SYS_SEND && running->pid<=SERVICE_COUNT){
+        frame->rax=post_message(a,b);
+    } 又如果(op==SYS_RECV && running->pid<=SERVICE_COUNT){
+        如果(running->sender==a && a!=0){
+            frame->rax=running->message;
+            running->sender=0;
+            running->received++;
+        } 又如果(peer_for(a)!=空){
+            running->wait_for=a;
+            running->state=WAIT_MESSAGE;
+            switch_task(frame,假);
+        }
+    } 又如果(op==SYS_SLEEP && a>=1 && a<=6000){
+        如果(running->pid==ASHELL_PID) console_reply(0);
+        running->until=system_ticks+a;
+        running->state=SLEEPING;
+        frame->rax=0;
+        switch_task(frame,假);
+    } 又如果(op==SYS_EXIT){
+        running->status=a;
+        running->state=EXITED;
+        wake_peers(running->pid);
+        switch_task(frame,假);
+    } 又如果(op==SYS_REPORT && running->pid==PULSE_PID){
+        u64 ticks=a>>16;
+        如果((a&65535)!=((samples+1)&65535) || ticks>system_ticks || ticks<sampled_ticks ||
+           running->received!=samples+1 || tasks[0].received!=samples+1) 返回;
+        sampled_ticks=ticks;
+        samples++;
+        如果(isolation_ok) after_fault=真;
+        frame->rax=0;
+    } 又如果((op==SYS_PANEL || op==SYS_ACTION) &&
+       (running->pid==WINDOW_PID || (running->pid>SERVICE_COUNT && running->owner==0))){
+        frame->rax=panel_call(op,a,b);
+    } 又如果(op==SYS_STOP && (running->pid==WINDOW_PID || running->pid==ASHELL_PID)){
+        frame->rax=stop_process(a);
+    } 又如果(op==SYS_BROWSER && (running->pid==WINDOW_PID || running->pid==ASHELL_PID)){
+        frame->rax=browser_call(a,b);
+    } 又如果((running->pid==WINDOW_PID || running->pid==ASHELL_PID) && op==SYS_ACCOUNT){
+        如果(a==0) frame->rax=user_id;
+        又如果((a==1 || a==2) && account_count>0 && user_id!=0){
+            lock_requested=真;logout_requested=a==2;frame->rax=0;
+        }
+    } 又如果((running->pid==WINDOW_PID || running->pid==ASHELL_PID) && op==SYS_AUDIO){
+        frame->rax=audio_call(a,b);
+    } 又如果((running->pid==WINDOW_PID || running->pid==ASHELL_PID) && op==SYS_POWER){
+        frame->rax=power_call(a);
+    } 又如果(running->pid==WINDOW_PID){
+        如果(op==SYS_DISPLAY) frame->rax=(u64(screen_w)<<32)|screen_h;
+        又如果(op==SYS_RESOLUTION) frame->rax=display_mode(a,b);
+        又如果(op==SYS_START && (b==1 || b==3) && user_buffer(a,布局.大小(FileOperation),假))
+            frame->rax=launch_process(转换(FileOperation*,a),b);
+        又如果(op==SYS_FRAME_WAIT && frame_submit(a,b)){
+            running->state=WAIT_FRAME;
+            switch_task(frame,假);
+        } 又如果(op==SYS_TYPE && (a==8 || a==9 || a==10 || (a>=KEY_LEFT && a<=KEY_DOWN) || (a>=32 && a<=126))){
+            设 shell:Process* = &tasks[ASHELL_PID-1];
+            如果(shell->state!=WAIT_KEY) 返回;
+            shell->context.rax=a;
+            shell->state=READY;
+            running->state=WAIT_CONSOLE;
+            switch_task(frame,假);
+        } 否则 frame->rax=desktop_query(op,a,b);
+    } 又如果(running->pid==ASHELL_PID){
+        如果(op==SYS_SYSTEM) frame->rax=desktop_query(op,a,b);
+        又如果(op==SYS_REPO) frame->rax=repository_call(a,b);
+        又如果(op==SYS_DATE) frame->rax=rtc_date();
+        又如果(op==SYS_NET && documents.settings[7]==0) frame->rax=network_call(a,b);
+        又如果(op==SYS_START && b<=2 && user_buffer(a,布局.大小(FileOperation),假)){
+            u64 result=launch_process(转换(FileOperation*,a),b);
+            frame->rax=result;
+            如果(b!=1 && result<=TASK_COUNT){
+                console_reply(0);
+                running->state=WAIT_CHILD;
+                switch_task(frame,假);
+            }
+        } 又如果(op==SYS_KEY){
+            console_caret(a);
+            running->state=WAIT_KEY;
+            console_reply(0);
+            console_dirty=真;
+            switch_task(frame,假);
+        } 否则 {
+            frame->rax=shell_call(op,a,b);
+        }
+    } 又如果(running->pid>SERVICE_COUNT){
+        如果(op==SYS_PUBLISH) frame->rax=publish_app(a,b);
+        又如果(op==SYS_THREAD) frame->rax=start_thread(a,b);
+        又如果(op==SYS_JOIN && a>SERVICE_COUNT && a<=TASK_COUNT && tasks[a-1].owner==running->pid){
+            设 child:Process* = &tasks[a-1];
+            如果(child->root==0){
+                frame->rax=child->status;child->owner=0;
+            } 否则 {
+                running->wait_for=a;running->state=WAIT_JOIN;switch_task(frame,假);
+            }
+        } 又如果(op==SYS_ARGUMENT && user_buffer(a,NAME_BYTES,真)){
+            内存.复制(转换(p,a),running->argument,NAME_BYTES);
+            frame->rax=0;
+        } 又如果(op==SYS_PRINT) frame->rax=shell_call(op,a,b);
+        又如果(op==SYS_READ && user_buffer(a,布局.大小(TextFile),真) &&
+               app_readable(转换(u8*,a))) frame->rax=storage_call(op,a,b);
+    }
+};
+
+// 只有从只读程序盘装入的编译器能在入口源码目录内解析 .at 模块。
+声明 app_readable(path:u8*)->bool {
+    如果(equal_path(path,running->argument)) 返回 真;
+    如果(running->owner!=0 || !equal_path(running->image,转换(u8*,"atvm.user")) ||
+       !valid_name(path) || !valid_name(running->argument)) 返回 假;
+    usize n=path_length(path),m=path_length(running->argument);
+    如果(n<=3 || m<=3 || !equal_path(path+n-3,转换(u8*,".at")) ||
+       !equal_path(running->argument+m-3,转换(u8*,".at"))) 返回 假;
+    假如(m!=0 && running->argument[m-1]!=47){m--;}
+    循环(usize i=0;i<m;i++){如果(path[i]!=running->argument[i]) 返回 假;}
+    返回 真;
+};

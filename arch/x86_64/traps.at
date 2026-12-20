@@ -1,0 +1,68 @@
+// 自检仅恢复指定读指令的异常，其他故障保留现场并停机。
+易失 u32 probe_state=0;
+Framebuffer* fault_display=空;
+裸函数 声明 probe_unmapped(addr:usize)->usize {
+    汇编("mov rax, [rcx]\nret");
+};
+裸函数 声明 probe_resume()->usize {
+    汇编("mov eax, 1\nret");
+};
+
+声明 trap_dispatch(frame:Trap*)->void {
+    bool user=(frame->cs&3)==3;
+    如果(ap_ready==1 && 内存.易失读32(转换(p,LAPIC_BASE+0x20))>>24==1 &&
+       ap_trap(frame,user)) 返回;
+    如果(frame->vector==RUN_VECTOR && !user){
+        dispatch_users(frame);
+        返回;
+    }
+    如果(user && running!=空 && frame->vector==CALL_VECTOR){
+        system_call(frame);
+        返回;
+    }
+    如果(frame->vector>=32 && handle_irq(frame->vector)){
+        如果(frame->vector==TIMER_VECTOR && scheduling){
+            如果(user) switch_task(frame,真);
+            否则 dispatch_users(frame);
+        }
+        返回;
+    }
+    // 用户程序自身的同步异常只终止当前进程。NMI、双重故障、机器检查仍走内核故障路径。
+    如果(user && running!=空 && frame->vector<32 && frame->vector!=2 &&
+       frame->vector!=8 && frame->vector!=18){
+        user_fault(frame);
+        返回;
+    }
+    usize address=0;
+    不安全 {address=硬件.读CR2();}
+    如果(frame->vector==14 && frame->error==0 && address==0 &&
+       probe_state==1 && frame->ip==usize(&probe_unmapped)){
+        serial_value(转换(u8*,"AOS:PROBE_PC="),frame->ip);
+        frame->ip=usize(&probe_resume);
+        probe_state=2;
+        返回;
+    }
+    serial_value(转换(u8*,"AOS:TRAP_VECTOR="),frame->vector);
+    serial_value(转换(u8*,"AOS:TRAP_ERROR="),frame->error);
+    serial_value(转换(u8*,"AOS:TRAP_PC="),frame->ip);
+    serial_value(转换(u8*,"AOS:TRAP_SP="),frame->sp);
+    如果(frame->vector==14) serial_value(转换(u8*,"AOS:TRAP_CR2="),address);
+    // 只有确认当前页表和显示可用后才绘制。故障路径不进入堆、不等待定时器。
+    如果(fault_display!=空){
+        设 fb:Framebuffer* = fault_display;
+        fault_display=空;
+        splash_init(fb);
+        orbit_frame(fb,0,1024,真);
+        label(fb,LABEL_STOPPED,fb->width/2,orbit_y(fb)+34);
+    }
+    serial_print(转换(u8*,"AOS:KERNEL_FAILED:TRAP\r\n"));
+    halt_cpu();
+};
+
+声明 probe_page_fault()->bool {
+    probe_state=1;
+    usize result=probe_unmapped(0);
+    bool ok=result==1 && probe_state==2;
+    probe_state=0;
+    返回 ok;
+};

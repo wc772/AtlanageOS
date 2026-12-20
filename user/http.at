@@ -1,0 +1,193 @@
+// HTTP/1.1 单响应。正文与头分开，只有完整解码后才能显示或写文件。
+u32 http_status=0,payload_start=0,payload_size=0;
+bool html=假;
+u8 location[768];
+声明 http_equal(start:u32,stop:u32,word:u8*)->bool {
+    u32 i=0;
+    假如(start+i<stop && word[i]!=0){
+        u8 c=page_body[start+i];
+        如果(c>=65 && c<=90) c+=32;
+        如果(c!=word[i]) 返回 假;
+        i++;
+    }
+    返回 start+i==stop && word[i]==0;
+};
+声明 line_end(at:u32,n:u32)->u32 {
+    假如(at+1<n){
+        如果(page_body[at]==13 && page_body[at+1]==10) 返回 at;
+        at++;
+    }
+    返回 n;
+};
+声明 decode_chunks(at:u32,n:u32)->bool {
+    u32 written=0;
+    假如(at<n){
+        u32 stop=line_end(at,n),count=0;
+        如果(stop==n || stop==at || page_body[at]==59) 返回 假;
+        假如(at<stop && page_body[at]!=59){
+            u8 c=page_body[at++];
+            如果(c>=48 && c<=57) count=count*16+c-48;
+            又如果(c>=65 && c<=70) count=count*16+c-55;
+            又如果(c>=97 && c<=102) count=count*16+c-87;
+            否则 返回 假;
+            如果(count>MAX_FILE_BYTES-written) 返回 假;
+        }
+        at=stop+2;
+        如果(count==0){
+            假如(at<n){
+                stop=line_end(at,n);
+                如果(stop==n) 返回 假;
+                如果(stop==at){payload_size=written;返回 stop+2==n;}
+                at=stop+2;
+            }
+            返回 假;
+        }
+        如果(at+count+2>n || be16(page_body+at+count)!=0x0d0a) 返回 假;
+        内存.移动(page_body+payload_start+written,page_body+at,count);
+        written+=count;at+=count+2;
+    }
+    返回 假;
+};
+声明 http_decode(n:u32)->bool {
+    如果(n<16 || !http_equal(0,7,转换(u8*,"http/1.")) ||
+       (page_body[7]!=48 && page_body[7]!=49) || page_body[8]!=32) 返回 假;
+    http_status=0;html=假;location[0]=0;
+    循环(u32 k=9;k<12;k++){
+        如果(page_body[k]<48 || page_body[k]>57) 返回 假;
+        http_status=http_status*10+page_body[k]-48;
+    }
+    u32 at=line_end(12,n)+2;
+    bool length_seen=假,chunked=假;
+    u32 size=0;
+    假如(at<n && at<16384){
+        u32 stop=line_end(at,n);
+        如果(stop==n || stop>16384) 返回 假;
+        如果(stop==at){
+            payload_start=at+2;
+            如果(chunked) 返回 !length_seen && decode_chunks(payload_start,n);
+            payload_size=n-payload_start;
+            返回 payload_size<=MAX_FILE_BYTES && (!length_seen || payload_size==size);
+        }
+        u32 colon=at;
+        假如(colon<stop && page_body[colon]!=58){colon++;}
+        如果(colon==stop || colon==at) 返回 假;
+        u32 p0=colon+1,q=stop;
+        假如(p0<q && (page_body[p0]==32 || page_body[p0]==9)){p0++;}
+        假如(q>p0 && (page_body[q-1]==32 || page_body[q-1]==9)){q--;}
+        如果(http_equal(at,colon,转换(u8*,"transfer-encoding"))){
+            如果(chunked || !http_equal(p0,q,转换(u8*,"chunked"))) 返回 假;
+            chunked=真;
+        } 又如果(http_equal(at,colon,转换(u8*,"content-length"))){
+            如果(length_seen || p0==q) 返回 假;
+            length_seen=真;
+            假如(p0<q){
+                u8 c=page_body[p0++];
+                如果(c<48 || c>57) 返回 假;
+                size=size*10+c-48;如果(size>MAX_FILE_BYTES) 返回 假;
+            }
+        } 又如果(http_equal(at,colon,转换(u8*,"location"))){
+            如果(location[0]!=0 || p0==q || q-p0>=768) 返回 假;
+            循环(u32 i=p0;i<q;i++){如果(page_body[i]<33 || page_body[i]>126) 返回 假;}
+            内存.复制(location,page_body+p0,q-p0);location[q-p0]=0;
+        } 又如果(http_equal(at,colon,转换(u8*,"content-type"))){
+            u32 sep=p0;
+            假如(sep<q && page_body[sep]!=59){sep++;}
+            html=http_equal(p0,sep,转换(u8*,"text/html"));
+        } 又如果(http_equal(at,colon,转换(u8*,"content-encoding")) && !http_equal(p0,q,转换(u8*,"identity"))) 返回 假;
+        at=stop+2;
+    }
+    返回 假;
+};
+声明 http_fetch(name:u8*,path:u8*,port:u32)->bool {
+    如果(*path==0) path=转换(u8*,"/");
+    循环(u32 step=0;step<=4;step++){
+        如果(!http_exchange(name,path,port)) 返回 假;
+        如果(http_status!=301 && http_status!=302 && http_status!=303 &&
+           http_status!=307 && http_status!=308) 返回 真;
+        如果(location[0]!=47 || location[1]==47) 返回 假;
+        path=location;
+    }
+    返回 假;
+};
+// 只收录站内根路径；忽略跨站地址、脚本协议及不完整的属性。
+声明 collect_href(pos:u32,end:u32)->void {
+    如果(!browsing || web_page.link_count>=16) 返回;
+    假如(pos<end){
+        假如(pos<end && page_body[pos]<=32){pos++;}
+        u32 attr=pos;
+        假如(pos<end && page_body[pos]>32 && page_body[pos]!=61){pos++;}
+        如果(pos==attr) 返回;
+        bool href=http_equal(attr,pos,转换(u8*,"href"));
+        假如(pos<end && page_body[pos]<=32){pos++;}
+        如果(pos>=end || page_body[pos]!=61) 继续;
+        pos++;假如(pos<end && page_body[pos]<=32){pos++;}
+        如果(pos>=end) 返回;
+        u8 quote=0;
+        如果(page_body[pos]==34 || page_body[pos]==39) quote=page_body[pos++];
+        u32 start=pos;
+        假如(pos<end && page_body[pos]!=quote && (quote!=0 || page_body[pos]>32)){pos++;}
+        u32 n=pos-start;
+        如果(quote!=0){如果(pos>=end) 返回;pos++;}
+        如果(!href) 继续;
+        如果(n==0 || n>255 || page_body[start]!=47 || (n>1 && page_body[start+1]==47)) 返回;
+        循环(u32 j=0;j<n;j++){
+            u8 c=page_body[start+j];如果(c<33 || c>126 || c==92) 返回;
+        }
+        内存.复制(web_page.links[web_page.link_count++],page_body+start,n);返回;
+    }
+};
+声明 http_text()->u32 {
+    u32 i=payload_start,limit=i+payload_size,written=0;
+    u8 hidden=0;
+    假如(i<limit && written<TEXT_BYTES-14){
+        u8 c=page_body[i++];
+        如果(html && c==60){
+            如果(i+3<=limit && http_equal(i,i+3,转换(u8*,"!--"))){
+                i+=3;
+                假如(i+3<=limit && !http_equal(i,i+3,转换(u8*,"-->"))){i++;}
+                i+=3;继续;
+            }
+            bool close=i<limit && page_body[i]==47;
+            如果(close) i++;
+            u32 start=i;
+            假如(i<limit && page_body[i]>32 && page_body[i]!=62 && page_body[i]!=47){i++;}
+            u32 stop=i;
+            u8 quote=0;
+            假如(i<limit){
+                u8 ch=page_body[i++];
+                如果(quote!=0){如果(quote==ch) quote=0;}
+                又如果(ch==34 || ch==39) quote=ch;
+                又如果(ch==62) 跳出;
+            }
+            u8 block=0;
+            如果(http_equal(start,stop,转换(u8*,"script"))) block=1;
+            如果(http_equal(start,stop,转换(u8*,"style"))) block=2;
+            如果(hidden!=0){如果(close && block==hidden) hidden=0;继续;}
+            如果(block!=0 && !close){hidden=block;继续;}
+            如果(!close && page_body[i-1]==62 && http_equal(start,stop,转换(u8*,"a"))) collect_href(stop,i-1);
+            如果(http_equal(start,stop,转换(u8*,"br")) || http_equal(start,stop,转换(u8*,"p")) ||
+               http_equal(start,stop,转换(u8*,"li")) || http_equal(start,stop,转换(u8*,"div")) ||
+               (stop==start+2 && (page_body[start]|32)==104 && page_body[start+1]>=49 && page_body[start+1]<=54)){
+                如果(written!=0 && page_body[written-1]!=10) page_body[written++]=10;
+            }
+            继续;
+        }
+        如果(hidden!=0) 继续;
+        如果(html && c==38){
+            如果(i+4<=limit && http_equal(i,i+4,转换(u8*,"amp;"))){c=38;i+=4;}
+            又如果(i+3<=limit && http_equal(i,i+3,转换(u8*,"lt;"))){c=60;i+=3;}
+            又如果(i+3<=limit && http_equal(i,i+3,转换(u8*,"gt;"))){c=62;i+=3;}
+            又如果(i+5<=limit && http_equal(i,i+5,转换(u8*,"quot;"))){c=34;i+=5;}
+            又如果(i+5<=limit && http_equal(i,i+5,转换(u8*,"nbsp;"))){c=32;i+=5;}
+        }
+        如果(c==10 || c>=32) page_body[written++]=c;
+    }
+    返回 written;
+};
+声明 http_get(name:u8*,path:u8*,port:u32)->bool {
+    如果(!http_fetch(name,path,port)) 返回 假;
+    emit(page_body,12);say(转换(u8*,"\n"));
+    u32 size=http_text();
+    emit(page_body,size);say(转换(u8*,"\n"));
+    返回 真;
+};

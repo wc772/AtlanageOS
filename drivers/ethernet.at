@@ -1,0 +1,69 @@
+// RTL8139 传统模式，8 KiB 接收环，四个独立发送缓冲区。轮询，不开放 DMA 地址。
+对齐(4096) u8 rx_ring[10240];
+对齐(4096) u8 tx_frames[4][1536];
+u16 nic=0;
+u32 rx_pos=0,tx_slot=0;
+
+声明 network_init()->void {
+    如果(pci_read(8,0)!=0x813910ec || usize(rx_ring)+10240>0xffffffff ||
+       usize(&tx_frames[0][0])+6144>0xffffffff) 返回;
+    u16 port=pci_port(8,16);
+    如果(port==0) 返回;
+    pci_enable(8);
+    不安全 {
+        硬件.写端口8(u16(port+0x52),0);
+        硬件.写端口8(u16(port+0x37),16);
+        u64 t=clock_ticks();
+        假如((硬件.读端口8(u16(port+0x37))&16)!=0){
+            如果(clock_ticks()-t>200000000) 返回;
+            硬件.暂停();
+        }
+        硬件.写端口16(u16(port+0x3c),0);
+        硬件.写端口32(u16(port+0x30),u32(usize(rx_ring)));
+        硬件.写端口8(u16(port+0x37),12);
+        硬件.写端口32(u16(port+0x44),0xe70a);
+        硬件.写端口32(u16(port+0x40),0x03000700);
+        硬件.写端口16(u16(port+0x38),0xfff0);
+        硬件.写端口16(u16(port+0x3e),0xffff);
+    }
+    rx_pos=0;tx_slot=0;nic=port;
+};
+声明 network_call(addr:usize,n:usize)->u64 {
+    如果(nic==0) 返回 CALL_ERROR;
+    设 buf:u8* = 转换(u8*,addr);
+    不安全 {
+        如果(n==0 && user_buffer(addr,6,真)){
+            循环(u32 i=0;i<6;i++){buf[i]=硬件.读端口8(u16(nic+i));}
+            返回 0;
+        }
+        如果(n==1 && user_buffer(addr,1514,真)){
+            如果((硬件.读端口8(u16(nic+0x37))&1)!=0) 返回 0;
+            u32 header=内存.易失读32(rx_ring+rx_pos);
+            u32 size=header>>16;
+            如果(size==0xfff0) 返回 0;
+            如果(size<18 || size>1518 || (header&1)==0){
+                nic=0;network_init();返回 CALL_ERROR;
+            }
+            内存.屏障();
+            循环(u32 i=0;i<size-4;i++){buf[i]=rx_ring[(rx_pos+i+4)%8192];}
+            rx_pos=(rx_pos+size+7)&0x1ffc;
+            内存.屏障();
+            硬件.写端口16(u16(nic+0x38),u16(rx_pos-16));
+            硬件.写端口16(u16(nic+0x3e),0x11);
+            返回 size-4;
+        }
+        如果(n>=14 && n<=1514 && user_buffer(addr,n,假)){
+            u16 reg=u16(nic+0x10+tx_slot*4);
+            如果((硬件.读端口32(reg)&0x2000)==0) 返回 CALL_ERROR;
+            设 dma:u8* = tx_frames[tx_slot];
+            内存.复制(dma,buf,n);
+            如果(n<60){内存.清零(dma+n,60-n);n=60;}
+            内存.屏障();
+            硬件.写端口32(u16(reg+16),u32(usize(dma)));
+            硬件.写端口32(reg,u32(n));
+            tx_slot=(tx_slot+1)%4;
+            返回 0;
+        }
+    }
+    返回 CALL_ERROR;
+};

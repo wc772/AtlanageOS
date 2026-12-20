@@ -1,0 +1,52 @@
+紧凑 C结构 Packed {
+    type: u8;
+    payload: u32;
+};
+对齐(2) C结构 Record {
+    flag: u8;
+    data: i32[3];
+};
+编译期断言(布局.大小(Packed)==5);
+编译期断言(布局.偏移(Record,data)==2);
+编译期断言(布局.对齐(Record)==2);
+编译期断言(布局.大小(Record)==14);
+编译期断言(布局.大小(usize)==8);
+函数指针 Binary(i64,i64)->i64;
+
+原生 声明 add(a:i64,b:i64)->i64 {
+    返回 a+b;
+};
+
+公开 声明 answer()->i64 {
+    设 callback:Binary=&add;
+    返回 callback(19,23);
+};
+
+公开 声明 check_data(src:u8*,n:usize)->u32 {
+    u8 dst[16]=[0];
+    如果(n>布局.大小(u8[16])) 返回 0;
+    内存.复制(&dst[0],src,n);
+    u32 total=0;
+    循环(usize i=0;i<n;i++){
+        如果(dst[i]==0) 继续;
+        total+=dst[i];
+    };
+    内存.移动(dst+1,dst,3);
+    内存.清零(dst,1);
+    返回 total+内存.读16(dst+2);
+};
+
+公开 声明 exchange(value:u64*,expected:u64,newval:u64)->bool {
+    返回 原子.比较交换(value,&expected,newval);
+};
+
+公开 声明 verify_widths(a:i8,b:u8,c:i16,d:u16,e:i32,f:u32,g:i64,h:u64)->i64 {
+    返回 a+b+c+d+e+i64(f)+g+i64(h);
+};
+
+调用约定(sysv) 声明 sum_sysv(a:i64,b:i64)->i64 {
+    返回 a+b;
+};
+声明 bridge(a:i64,b:i64)->i64 {
+    返回 sum_sysv(a,b);
+};

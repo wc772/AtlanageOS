@@ -1,0 +1,77 @@
+u8 screen_bytes[131072];
+FileStream snapshot;
+A3矩形 crop;
+i32 crop_x=0,crop_y=0;
+bool selecting_area=假,grab_frame=假;
+声明 snip_pointer(down:bool)->void {
+    如果(down && !held){crop_x=pointer_x;crop_y=pointer_y;selecting_area=真;}
+    如果(!selecting_area) 返回;
+    crop.x=lower(pointer_x,crop_x);crop.y=lower(pointer_y,crop_y);
+    crop.w=upper(pointer_x,crop_x)-crop.x+1;
+    crop.h=upper(pointer_y,crop_y)-crop.y+1;
+    如果(!down){
+        selecting_area=假;show_panel(0);
+        如果(crop.w>=4 && crop.h>=4) grab_frame=真;
+    }
+    redraw();
+};
+声明 snip_preview()->void {
+    如果(!selecting_area){
+        A3矩形 hint=[canvas_w/2-148,canvas_h-74,296,54];
+        surface(&hint,12,2);
+        A3_标签(hint.x+18,hint.y+15,local_label(转换(u8*,"拖动截图，右键取消"),转换(u8*,"Drag area / right cancel")));
+        返回;
+    }
+    A3_填充(crop.x,crop.y,crop.w,2,89);A3_填充(crop.x,crop.y+crop.h-2,crop.w,2,89);
+    A3_填充(crop.x,crop.y,2,crop.h,89);A3_填充(crop.x+crop.w-2,crop.y,2,crop.h,89);
+};
+
+声明 shot_name(color:bool)->bool {
+    内存.清零(&snapshot,布局.大小(FileStream));
+    内存.复制(snapshot.name,转换(u8*,"screen"),6);
+    设 ext:u8* = 转换(u8*,".pgm");
+    如果(color) ext=转换(u8*,".bmp");
+    read_directory();
+    循环(u32 i=0;i<=FS_SLOTS;i++){
+        u32 at=6;
+        如果(i!=0){snapshot.name[6]=u8(48+i/10);snapshot.name[7]=u8(48+i%10);at=8;}
+        内存.复制(snapshot.name+at,ext,5);
+        bool used=假;
+        循环(usize k=0;k<FS_SLOTS;k++){
+            设 name:u8* = files.items[k].name;
+            u32 j=0;
+            假如(j<=at+4 && name[j]==snapshot.name[j]){j++;}
+            如果(j>at+4){used=真;跳出;}
+        }
+        如果(!used) 返回 真;
+    }
+    返回 假;
+};
+
+声明 save_shot(n:u32)->void {
+    snapshot.addr=usize(screen_bytes);snapshot.length=n;
+    如果(request(SYS_CAPTURE,usize(&snapshot),0)==n){
+        confirm_power=4;read_directory();notify(NOTICE_SHOT);
+    } 否则 {confirm_power=5;notify(NOTICE_FAILED);}
+};
+声明 color_shot()->void {
+    grab_frame=假;
+    如果(!shot_name(真)){notify(NOTICE_FAILED);返回;}
+    i32 width=crop.w,height=crop.h;
+    如果(width>448){height=upper(1,448*height/width);width=448;}
+    如果(height>284){width=upper(1,284*width/height);height=284;}
+    i32 pitch=(width+3)/4*4;
+    u32 size=u32(1078+pitch*height);
+    内存.清零(screen_bytes,size);
+    screen_bytes[0]=66;screen_bytes[1]=77;
+    内存.写32(screen_bytes+2,size);内存.写32(screen_bytes+10,1078);
+    内存.写32(screen_bytes+14,40);内存.写32(screen_bytes+18,u32(width));内存.写32(screen_bytes+22,u32(height));
+    内存.写32(screen_bytes+26,0x80001);内存.写32(screen_bytes+34,u32(pitch*height));
+    循环(u32 i=0;i<256;i++){内存.写32(screen_bytes+54+4*i,theme_rgb(i,settings.light));}
+    循环(i32 y=0;y<height;y++){
+        i32 sy=crop.y+y*crop.h/height;
+        设 row:u8* = canvas+(canvas_h-1-sy)*canvas_w+crop.x;
+        循环(i32 x=0;x<width;x++){screen_bytes[1078+y*pitch+x]=row[x*crop.w/width];}
+    }
+    save_shot(size);
+};

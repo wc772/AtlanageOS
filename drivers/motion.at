@@ -1,0 +1,116 @@
+// 13 颗白球共用一条半径 23px 的轨道。角度一圈 256 格，坐标单位 1/8px。
+有 i32 quarter[65]=[
+    0,5,9,14,18,23,27,31,36,40,45,49,53,58,62,66,70,
+    75,79,83,87,91,95,98,102,106,110,113,117,120,124,127,130,
+    133,136,139,142,145,148,150,153,155,158,160,162,164,166,168,
+    170,172,173,175,176,177,178,180,180,181,182,183,183,184,184,184,184
+];
+预处理.有 ORBIT_MS 960
+预处理.有 MORPH_MS 360
+预处理.有 HOLD_MS 620
+// 固件和内核分别持有一份状态。内核时钟开始工作后，帧间可以休眠。
+bool timer_ready=假;
+
+// 按球在轨道上的邻近位置分配叉的四条臂和中心，减少穿过中心的路径。
+有 i32 cross_x[13]=[-3,-2,-1,-3,-2,-1, 2, 3, 1,0, 1, 3, 2];
+有 i32 cross_y[13]=[-3,-2,-1, 3, 2, 1, 2, 3, 1,0,-1,-3,-2];
+
+声明 orbit_axis(phase:u32)->i32 {
+    u32 step=phase&63;
+    如果((phase&64)!=0) step=64-step;
+    如果((phase&128)!=0) 返回 -quarter[step];
+    返回 quarter[step];
+};
+
+// 以局部缓冲合成整帧。相遇的小球取覆盖率最大值，不会在擦除前一帧时闪烁。
+声明 dot(tile:u8*,cx:i32,cy:i32)->void {
+    i32 left=(cx+256)/8,top=(cy+256)/8;
+    循环(i32 y=top-3;y<=top+4;y++){
+        循环(i32 x=left-3;x<=left+4;x++){
+            i32 dx=(x-32)*8-cx,dy=(y-32)*8-cy;
+            i32 r=dx*dx+dy*dy;
+            如果(r>=625) 继续;
+            u32 shade=255;
+            如果(r>289) shade=u32(625-r)*255/336;
+            如果(shade>tile[y*64+x]) tile[y*64+x]=u8(shade);
+        }
+    }
+};
+
+声明 orbit_y(fb:Framebuffer*)->u32 {
+    如果(fb->height<360) 返回 fb->height/3+76;
+    返回 fb->height*43/100+104;
+};
+
+声明 clock_ticks()->u64 {
+    不安全 {返回 硬件.读取时钟();}
+};
+
+声明 orbit_phase(ms:u64)->u32 {
+    返回 144+u32(ms%ORBIT_MS)*256/ORBIT_MS;
+};
+
+声明 splash_ms(info:BootInfo*)->u64 {
+    返回 (clock_ticks()-info->splash_start)/info->ticks_per_ms;
+};
+
+声明 wait_frame(info:BootInfo*,ms:u64)->void {
+    u64 start=clock_ticks(),duration=info->ticks_per_ms*ms;
+    不安全 {
+        假如(clock_ticks()-start<duration){
+            如果(timer_ready && (硬件.读取标志()&0x200)!=0) 硬件.停机();
+            否则 硬件.暂停();
+        }
+    }
+};
+
+声明 orbit_frame(fb:Framebuffer*,phase:u32,mix:i32,failed:bool)->void {
+    u8 tile[4096];
+    循环(i32 i=0;i<13;i++){
+        u32 angle=phase+256-u32(i)*16;
+        i32 x=orbit_axis(angle+64),y=orbit_axis(angle);
+        // 勾的两段分别有 4 和 8 个间距，叉的两条对角线共用中心球。
+        i32 tx=-216+i*36,ty=128;
+        如果(i<=4) ty-=36*(4-i);
+        否则 ty-=36*(i-4);
+        如果(failed){
+            tx=cross_x[i]*44;
+            ty=cross_y[i]*44;
+        }
+        dot(tile,x+(tx-x)*mix/1024,y+(ty-y)*mix/1024);
+    }
+    u32 left=fb->width/2-32,top=orbit_y(fb)-32;
+    循环(u32 row=0;row<64;row++){
+        循环(u32 col=0;col<64;col++){
+            pixel(fb,left+col,top+row,tile[row*64+col]);
+        }
+    }
+};
+
+声明 finish_splash(info:BootInfo*,failed:bool,reason:u32)->void {
+    设 fb:Framebuffer* = &info->fb;
+    如果(!valid_fb(fb)) 返回;
+    如果(info->ticks_per_ms<1000 || info->ticks_per_ms>20000000){
+        orbit_frame(fb,0,1024,failed);
+        如果(failed) label(fb,reason,fb->width/2,orbit_y(fb)+34);
+        返回;
+    }
+    u64 elapsed=splash_ms(info);
+    假如(elapsed<ORBIT_MS){
+        orbit_frame(fb,orbit_phase(elapsed),0,failed);
+        wait_frame(info,15);
+        elapsed=splash_ms(info);
+    }
+    u32 phase=orbit_phase(elapsed);
+    u64 start=elapsed;
+    假如(elapsed-start<MORPH_MS){
+        // smoothstep：两端低速，中间加速。以经过时间而不是帧数推进。
+        i32 t=i32(elapsed-start)*1024/MORPH_MS;
+        i32 mix=t*t/1024*(3072-2*t)/1024;
+        orbit_frame(fb,phase,mix,failed);
+        wait_frame(info,15);
+        elapsed=splash_ms(info);
+    }
+    orbit_frame(fb,phase,1024,failed);
+    如果(failed) label(fb,reason,fb->width/2,orbit_y(fb)+34);
+};

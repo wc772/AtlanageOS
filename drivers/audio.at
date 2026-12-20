@@ -1,0 +1,218 @@
+// Intel 82801AA AC97：PCM Out，48 kHz，双声道。只有内核固定的页参与 DMA。
+u16 mixer=0,pcm=0;
+u32 volume=65;
+bool muted=假;
+对齐(16) u8 audio_desc[256];
+对齐(4096) u8 audio_data[3145728];
+u32 wav_offset=0,wav_count=0,wav_rate=0,wav_channels=0,wav_sample=0,wav_format=0;
+
+声明 wav_parse(n:usize)->bool {
+    如果(n<44 || 内存.读32(transfer)!=0x46464952 || 内存.读32(transfer+4)!=n-8 ||
+       内存.读32(transfer+8)!=0x45564157) 返回 假;
+    usize pos=12;
+    wav_rate=0;wav_offset=0;
+    假如(pos+8<=n){
+        u32 key=内存.读32(transfer+pos),size=内存.读32(transfer+pos+4);
+        pos+=8;
+        如果(size>n-pos) 返回 假;
+        如果(key==0x20746d66){
+            设 fmt:u8* = transfer+pos;
+            如果(wav_rate!=0 || size<16) 返回 假;
+            wav_format=内存.读16(fmt);
+            wav_rate=内存.读32(fmt+4);wav_channels=内存.读16(fmt+2);
+            u32 bits=内存.读16(fmt+14);
+            如果(wav_rate<8000 || wav_rate>96000 || wav_channels<1 || wav_channels>2 ||
+               (bits!=8 && bits!=16) ||
+               (wav_format!=1 && ((wav_format!=6 && wav_format!=7) || bits!=8))) 返回 假;
+            wav_sample=bits/8;
+            u32 stride=wav_channels*wav_sample;
+            如果(内存.读16(fmt+12)!=stride || 内存.读32(fmt+8)!=stride*wav_rate) 返回 假;
+        } 又如果(key==0x61746164){
+            如果(wav_offset!=0 || size==0) 返回 假;
+            wav_offset=u32(pos);wav_count=size;
+        }
+        pos+=size+(size&1);
+    }
+    如果(pos!=n || wav_offset==0 || wav_rate==0 || wav_count%(wav_channels*wav_sample)!=0) 返回 假;
+    wav_count=wav_count/(wav_channels*wav_sample);
+    返回 真;
+};
+声明 wav_value(frame:u32,channel:u32)->i32 {
+    如果(wav_channels==1) channel=0;
+    设 src:u8* = transfer+wav_offset+(frame*wav_channels+channel)*wav_sample;
+    如果(wav_format==6 || wav_format==7){
+        u32 v=*src;
+        如果(wav_format==6) v^=85;否则 v^=255;
+        u32 segment=(v>>4)&7;
+        i32 s=i32(v&15)*16+8;
+        如果(wav_format==6){
+            如果(segment!=0) s=(s+256)<<(segment-1);
+            如果((v&128)==0) s= -s;
+        } 否则 {
+            s=(((s-8)/2+132)<<segment)-132;
+            如果((v&128)!=0) s= -s;
+        }
+        返回 s;
+    }
+    如果(wav_sample==1) 返回 (i32(*src)-128)*256;
+    返回 i32(i16(内存.读16(src)));
+};
+声明 wav_convert(mix_bytes:usize)->usize {
+    u64 phase=0;
+    usize at=0;
+    假如(phase<u64(wav_count)*48000){
+        u32 frame=u32(phase/48000),next=frame;
+        如果(frame+1<wav_count) next++;
+        i32 fraction=i32(phase%48000);
+        循环(u32 c=0;c<2;c++){
+            i32 s=wav_value(frame,c)*(48000-fraction)+wav_value(next,c)*fraction;
+            s=s/48000;
+            如果(at<mix_bytes){
+                s+=i32(i16(内存.读16(audio_data+at)));
+                如果(s>32767) s=32767;
+                如果(s< -32768) s= -32768;
+            }
+            内存.写16(audio_data+at,u16(s));at+=2;
+        }
+        phase+=wav_rate;
+    }
+    如果(at<mix_bytes) 返回 mix_bytes;
+    返回 at;
+};
+对齐(16) u8 input_desc[8];
+对齐(4096) u8 input_audio[96000];
+bool recording=假;
+声明 record_start()->u64 {
+    如果(recording || usize(input_audio)+96000>0xffffffff || usize(input_desc)+8>0xffffffff) 返回 ACCESS_DENIED;
+    内存.清零(input_audio,96000);
+    内存.写32(input_desc,u32(usize(input_audio)));
+    内存.写32(input_desc+4,48000);
+    内存.屏障();
+    不安全 {
+        硬件.写端口8(u16(pcm+11),2);
+        如果((硬件.读端口8(u16(pcm+11))&2)!=0) 返回 CALL_ERROR;
+        硬件.写端口16(u16(mixer+26),0);
+        硬件.写端口16(u16(mixer+28),0);
+        硬件.写端口32(pcm,u32(usize(input_desc)));
+        硬件.写端口8(u16(pcm+5),0);
+        硬件.写端口8(u16(pcm+11),1);
+    }
+    recording=真;
+    返回 0;
+};
+声明 record_stop(name:u8*)->u64 {
+    如果(!recording) 返回 CALL_ERROR;
+    u16 left=0,status=0;
+    不安全 {
+        left=硬件.读端口16(u16(pcm+8));
+        status=硬件.读端口16(u16(pcm+6));
+        硬件.写端口8(u16(pcm+11),0);
+    }
+    recording=假;
+    内存.屏障();
+    如果(name==空 || left!=0 || (status&0x15)!=5) 返回 CALL_ERROR;
+    内存.写32(transfer,0x46464952);内存.写32(transfer+4,96036);
+    内存.写32(transfer+8,0x45564157);内存.写32(transfer+12,0x20746d66);
+    内存.写32(transfer+16,16);内存.写32(transfer+20,0x20001);
+    内存.写32(transfer+24,48000);内存.写32(transfer+28,192000);
+    内存.写32(transfer+32,0x100004);内存.写32(transfer+36,0x61746164);
+    内存.写32(transfer+40,96000);内存.复制(transfer+44,input_audio,96000);
+    u64 result=store(name,transfer,96044,真,PRIVATE_FILE);
+    如果(result==96044) 返回 0;
+    返回 result;
+};
+
+声明 mixer_apply()->void {
+    u16 value=u16(((100-volume)*31/100)*257);
+    如果(muted || volume==0) value=0x8000;
+    不安全 {硬件.写端口16(u16(mixer+24),value);}
+};
+声明 audio_init()->void {
+    如果(pci_read(7,0)!=0x24158086 || usize(audio_data)+布局.大小(u8[3145728])>0xffffffff ||
+       usize(audio_desc)+256>0xffffffff) 返回;
+    mixer=pci_port(7,16);
+    pcm=pci_port(7,20);
+    如果(mixer==0 || pcm==0){pcm=0;返回;}
+    pci_enable(7);
+    不安全 {
+        硬件.写端口32(u16(pcm+44),2);
+        硬件.写端口16(mixer,0);
+        硬件.写端口16(u16(mixer+2),0);
+    }
+    如果(documents.settings[0]==1 && documents.settings[1]<=100){
+        volume=documents.settings[1];muted=documents.settings[2]!=0;
+    }
+    mixer_apply();
+};
+声明 audio_play(name:u8*,second:u8*)->u64 {
+    usize size=48000;
+    如果(name!=空){
+        usize n=fetch(name,MAX_FILE_BYTES);
+        如果(n>MAX_FILE_BYTES) 返回 n;
+        如果(!wav_parse(n)) 返回 BAD_NAME;
+    }
+    不安全 {
+        硬件.写端口8(u16(pcm+27),0);
+        硬件.写端口8(u16(pcm+27),2);
+        如果((硬件.读端口8(u16(pcm+27))&2)!=0) 返回 CALL_ERROR;
+    }
+    如果(name!=空){
+        size=wav_convert(0);
+        如果(second!=空){
+            usize other=fetch(second,MAX_FILE_BYTES);
+            如果(other>MAX_FILE_BYTES) 返回 other;
+            如果(!wav_parse(other)) 返回 BAD_NAME;
+            size=wav_convert(size);
+        }
+    }
+    否则 {
+        循环(usize i=0;i<size/4;i++){
+            i32 v=i32(i%96);
+            如果(v>48) v=96-v;
+            u16 s=u16((v-24)*500);
+            内存.写16(audio_data+4*i,s);
+            内存.写16(audio_data+4*i+2,s);
+        }
+    }
+    u8 entries=0;
+    循环(usize offset=0;offset<size;offset+=131068){
+        usize chunk=size-offset;
+        如果(chunk>131068) chunk=131068;
+        内存.写32(audio_desc+8*entries,u32(usize(audio_data)+offset));
+        内存.写32(audio_desc+8*entries+4,u32(chunk/2));
+        entries++;
+    }
+    内存.屏障();
+    不安全 {
+        硬件.写端口32(u16(pcm+16),u32(usize(audio_desc)));
+        硬件.写端口8(u16(pcm+21),u8(entries-1));
+        硬件.写端口8(u16(pcm+27),1);
+    }
+    返回 0;
+};
+声明 audio_call(a:usize,b:usize)->u64 {
+    如果(pcm==0) 返回 CALL_ERROR;
+    如果(b==0){
+        如果(muted) 返回 volume+256;
+        返回 volume;
+    }
+    如果(b==1 && a<=100 || b==2 && a<=1){
+        stage_data();
+        pending.settings[0]=1;
+        pending.settings[1]=u8(volume);
+        如果(b==1) pending.settings[1]=u8(a);
+        否则 pending.settings[2]=u8(a);
+        如果(commit_data()!=0) 返回 CALL_ERROR;
+        volume=documents.settings[1];muted=documents.settings[2]!=0;
+        mixer_apply();
+        返回 0;
+    }
+    如果(b==3 && (a==0 || user_buffer(a,NAME_BYTES,假))) 返回 audio_play(转换(u8*,a),空);
+    如果(b==6 && user_buffer(a,布局.大小(FileOperation),假)){
+        设 tracks:FileOperation* = 转换(FileOperation*,a);
+        返回 audio_play(tracks->src,tracks->dst);
+    }
+    如果(b==4 && running->pid==ASHELL_PID) 返回 record_start();
+    如果(b==5 && running->pid==ASHELL_PID && user_buffer(a,NAME_BYTES,假)) 返回 record_stop(转换(u8*,a));
+    返回 CALL_ERROR;
+};

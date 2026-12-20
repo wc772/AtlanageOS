@@ -1,0 +1,111 @@
+// 标注保留原始 BMP 像素和调色板，撤销只移动笔画边界，另存时再合并。
+C结构 PenPoint {x:u16;y:u16;ink:u8;start:bool;};
+PenPoint strokes[4096];
+u32 pen_count=0,pen_total=0,pen_color=0;
+bool marking=假,drawing=假;
+u8 ink_layer[131072];
+u8 ink_colors[6]=[84,81,80,86,91,0];
+
+声明 reset_markup()->void {
+    drawing=假;marking=假;pen_count=0;pen_total=0;pen_color=0;
+    内存.清零(ink_layer,131072);
+};
+声明 media_bounds(w:A3矩形*,box:A3矩形*)->void {
+    i32 wide=w->w-48,high=wide*i32(picture_h)/i32(picture_w);
+    如果(high>w->h-126){high=w->h-126;wide=high*i32(picture_w)/i32(picture_h);}
+    wide=upper(1,wide);high=upper(1,high);
+    A3_矩形(box,w->x+(w->w-wide)/2,w->y+(w->h+high)/2-high+1,wide,high);
+};
+声明 ink_line(index:u32)->void {
+    设 end:PenPoint* = &strokes[index];
+    i32 x=end->x,y=end->y;
+    如果(!end->start && index>0){x=strokes[index-1].x;y=strokes[index-1].y;}
+    i32 dx=i32(end->x)-x,dy=i32(end->y)-y;
+    i32 steps=upper(1,upper(upper(dx,-dx),upper(dy,-dy)));
+    i32 r=1;如果(end->ink==0) r=5;
+    循环(i32 i=0;i<=steps;i++){
+        i32 cx=x+dx*i/steps,cy=y+dy*i/steps;
+        i32 left=upper(cx-r,0),right=lower(cx+r+1,i32(picture_w));
+        循环(i32 j=upper(cy-r,0);j<=cy+r && j<i32(picture_h);j++){
+            内存.填充(ink_layer+j*i32(frame_stride)+left,end->ink,usize(right-left));
+        }
+    }
+};
+声明 pen_pointer(first:bool)->void {
+    如果(!marking || !indexed_image || active!=FILES || file_mode!=MEDIA_MODE) 返回;
+    A3矩形 box;
+    media_bounds(&windows[FILES],&box);
+    如果(!A3_命中(&box,pointer_x,pointer_y)){drawing=假;返回;}
+    如果(!first && !drawing) 返回;
+    如果(pen_count==4096){drawing=假;file_message=local_label(转换(u8*,"请先另存"),转换(u8*,"Save a copy first"));invalidate(FILES);返回;}
+    i32 x=(pointer_x-box.x)*i32(picture_w)/box.w;
+    i32 y=i32(picture_h)-1-(box.y+box.h-1-pointer_y)*i32(picture_h)/box.h;
+    如果(!first && pen_count>0 && strokes[pen_count-1].x==x && strokes[pen_count-1].y==y) 返回;
+    drawing=真;
+    设 pt:PenPoint* = &strokes[pen_count];
+    pt->x=u16(x);pt->y=u16(y);pt->start=first;pt->ink=ink_colors[pen_color];
+    ink_line(pen_count);pen_count++;pen_total=pen_count;invalidate(FILES);
+};
+声明 pen_history(redo:bool)->void {
+    drawing=假;
+    如果(redo){
+        如果(pen_count>=pen_total) 返回;
+        若 {ink_line(pen_count);pen_count++;} 假如(pen_count<pen_total && !strokes[pen_count].start);
+    } 否则 {
+        如果(pen_count==0) 返回;
+        若 {pen_count--;} 假如(pen_count>0 && !strokes[pen_count].start);
+        内存.清零(ink_layer,131072);
+        循环(u32 i=0;i<pen_count;i++){ink_line(i);}
+    }
+    file_message=空;invalidate(FILES);
+};
+声明 save_markup()->bool {
+    如果(!indexed_image || file_mode!=MEDIA_MODE || pen_count==0) 返回 假;
+    如果(!shot_name(真)){notify(NOTICE_FAILED);返回 假;}
+    u32 n=frame_stride*picture_h+1078;
+    内存.复制(screen_bytes,media_bytes,n);
+    u8 mapped[256];
+    循环(u32 k=0;k<5;k++){
+        u32 ink=ink_colors[k];
+        u32 rgb=theme_rgb(ink,settings.light);
+        i32 best=200000;
+        循环(u32 i=0;i<256;i++){
+            u32 other=内存.读32(media_bytes+54+i*4);
+            i32 r=i32(rgb>>16)-i32((other>>16)&255);
+            i32 g=i32((rgb>>8)&255)-i32((other>>8)&255),b=i32(rgb&255)-i32(other&255);
+            i32 d=r*r+g*g+b*b;
+            如果(d<best){mapped[ink]=u8(i);best=d;}
+            如果(best==0) 跳出;
+        }
+    }
+    循环(u32 j=0;j<n-1078;j++){
+        如果(ink_layer[j]!=0) screen_bytes[1078+j]=mapped[ink_layer[j]];
+    }
+    save_shot(n);
+    如果(confirm_power!=4) 返回 假;
+    内存.复制(media_bytes,screen_bytes,n);
+    内存.复制(media.name,snapshot.name,NAME_BYTES);
+    reset_markup();invalidate(FILES);返回 真;
+};
+声明 markup_bar(w:A3矩形*,click:bool)->void {
+    i32 x=w->x+148,y=w->y+12,r=w->x+w->w-96;
+    如果(!marking){
+        如果(action(x,y,96,local_label(转换(u8*,"标注 M"),转换(u8*,"Draw M")),60,click)) file_key(FILES,109);
+        如果(pen_count!=0 && action(r-80,y,78,local_label(转换(u8*,"另存"),转换(u8*,"Save as")),40,click)) save_markup();
+        返回;
+    }
+    i32 step=lower(30,(r-x-88)/6);
+    循环(u32 i=0;i<6;i++){
+        A3矩形 swatch=[x+step*i32(i),y+4,step-3,26];
+        如果(click){
+            如果(A3_命中(&swatch,pointer_x,pointer_y)){pen_color=i;invalidate(FILES);返回;}
+        } 否则 {
+            i32 edge=1;如果(i==pen_color) edge=2;
+            A3_边框(&swatch,5,edge);
+            如果(i==5) A3_字符(swatch.x+swatch.w/2-5,y+7,120);
+            否则 A3_填充(swatch.x+4,swatch.y+4,swatch.w-8,18,ink_colors[i]);
+        }
+    }
+    如果(step==30 && r-x>=304 && action(r-124,y,40,转换(u8*,"<"),10,click)){pen_history(假);返回;}
+    如果(action(r-78,y,76,local_label(转换(u8*,"另存"),转换(u8*,"Save as")),40,click)) save_markup();
+};

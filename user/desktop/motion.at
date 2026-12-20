@@ -1,0 +1,116 @@
+// 动画使用 100 Hz 系统时钟。只在动效期间要求下一帧；窗口逻辑位置不随帧率变化。
+u32 motion_id=DESKTOP,motion_kind=0;
+u64 motion_start=0;
+i32 motion_gap=0;
+A3矩形 source_rect;
+u8 thumbnail[120][180];
+i32 thumb_w=0,thumb_h=0;
+
+声明 motion_enabled()->bool {返回 (settings.layout&REDUCE_MOTION)==0;};
+声明 easing(now:u64,start:u64)->i32 {
+    如果(!motion_enabled() || now>=start+16) 返回 0;
+    如果(now<=start) 返回 256;
+    i32 t=16-i32(now-start);
+    返回 t*t;
+};
+
+声明 animate_window(id:u32,kind:u32)->void {
+    如果(motion_kind!=0) redraw();
+    motion_kind=0;motion_gap=0;
+    如果(!motion_enabled()) 返回;
+    motion_id=id;motion_kind=kind;motion_start=request(SYS_TICKS,0,0);
+    如果(kind==2){
+        内存.复制(&source_rect,&windows[id],布局.大小(A3矩形));
+        设 r:A3矩形* = &source_rect;
+        thumb_w=lower(180,r->w);thumb_h=lower(120,r->h);
+        循环(i32 j=0;j<thumb_h;j++){
+            i32 row=(canvas_h-1-r->y-j*r->h/thumb_h)*canvas_w;
+            循环(i32 i=0;i<thumb_w;i++){thumbnail[j][i]=canvas[row+r->x+i*r->w/thumb_w];}
+        }
+    }
+};
+
+声明 advance_motion(now:u64)->bool {
+    bool busy=假;
+    如果(motion_kind!=0){
+        motion_gap=easing(now,motion_start);
+        如果(motion_kind==1) invalidate(motion_id);
+        否则 redraw();
+        如果(motion_gap==0) motion_kind=0;
+        否则 busy=真;
+    }
+    如果(overlay!=0){
+        i32 d=easing(now,overlay_start)/14;
+        如果(d!=slide){slide=d;redraw();}
+        如果(d!=0) busy=真;
+    }
+    返回 busy;
+};
+
+声明 shrink_window()->void {
+    如果(motion_kind!=2 || motion_gap==0) 返回;
+    设 r:A3矩形* = &source_rect;
+    i32 w=42+(r->w-42)*motion_gap/256,h=32+(r->h-32)*motion_gap/256;
+    i32 x=(canvas_w-w)/2+(2*r->x+r->w-canvas_w)*motion_gap/512;
+    i32 y=22+(r->y-22)*motion_gap/256;
+    i32 columns=lower(w,thumb_w),rows=lower(h,thumb_h);
+    循环(i32 j=0;j<rows;j++){
+        i32 bottom=y+j*h/rows,top=y+(j+1)*h/rows;
+        如果(top<=clip_b || bottom>=clip_t) 继续;
+        设 row:u8* = canvas+(canvas_h-1-bottom)*canvas_w+x;
+        循环(i32 i=0;i<columns;i++){
+            i32 left=i*w/columns,right=(i+1)*w/columns;
+            内存.填充(row+left,thumbnail[j*thumb_h/rows][i*thumb_w/columns],usize(right-left));
+        }
+        循环(i32 k=1;k<top-bottom;k++){内存.复制(row-k*canvas_w,row,usize(w));}
+    }
+};
+
+// 阴影只处理外沿，不复制整块窗口，按下面的壁纸色阶作明暗变化。
+声明 shade_span(x:i32,y:i32,w:i32,level:i32)->void {
+    如果(y<clip_b || y>=clip_t) 返回;
+    i32 end=lower(clip_r,x+w);
+    设 row:u8* = canvas+(canvas_h-1-y)*canvas_w;
+    循环(i32 i=upper(x,clip_l);i<end;i++){
+        i32 c=row[i];
+        如果(c>=16 && c<80){
+            如果(settings.light==1 || settings.light==3) row[i]=u8(lower(79,c+level));
+            否则 row[i]=u8(upper(16,c-level));
+        } 又如果(c==0 || c==90) row[i]=u8(224+lower(7,level/2));
+    }
+};
+
+声明 surface(r:A3矩形*,radius:i32,edge:i32)->void {
+    i32 x=r->x,y=r->y,w=r->w,h=r->h;
+    如果(x>=clip_r+12 || x+w<=clip_l-12 || y>=clip_t+14 || y+h<=clip_b-10) 返回;
+    循环(i32 j=upper(y-12,clip_b);j<lower(y+h+7,clip_t);j++){
+        i32 v=upper(0,upper(y+10-j,j-y-h+15));
+        如果(v>21) 继续;
+        i32 off=0;
+        如果(v>10) off=(v-10)*(v-10)/10;
+        i32 k=upper(1,(11-off)*(11-off)/12);
+        如果(j<y || j>=y+h) shade_span(x+12,j,w-24,k);
+        如果(x-10>=clip_r || x+w+10<=clip_l) 继续;
+        循环(i32 d=0;d<22;d++){
+            如果(v==0 && d<12) 继续;
+            i32 dist=d*d+v*v;
+            如果(dist>=470) 跳出;
+            i32 a=lower(12,1+(470-dist)*(470-dist)/13500);
+            shade_span(x+11-d,j,1,a);shade_span(x+w-12+d,j,1,a);
+        }
+    }
+    A3_边框(r,radius,edge);
+};
+
+声明 draw_layer(id:u32,now:u64)->void {
+    设 w:A3矩形* = &windows[id];
+    i32 x=w->x,y=w->y;
+    如果(motion_kind==1 && motion_id==id) w->y-=motion_gap/12;
+    如果(motion_kind==3) w->x+=motion_gap/7;
+    如果(x!=w->x || y!=w->y) layout();
+    i32 bottom=clip_b;
+    clip_b=upper(clip_b,BAR);
+    paint_window(id,now);
+    clip_b=bottom;
+    如果(x!=w->x || y!=w->y){w->x=x;w->y=y;layout();}
+};

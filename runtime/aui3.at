@@ -1,0 +1,313 @@
+// AUI3 的 AOS 原生子集。保留左下原点；只有像素提交和输入适配层翻转 Y。
+导入.文件("user.at");
+导入.文件("utf8.at");
+导入.文件("glyphs.at");
+
+C结构 A3矩形 { x:i32; y:i32; w:i32; h:i32; };
+C结构 A3控件 {
+    box:A3矩形;
+    window:u32;
+    focus:bool;
+};
+C结构 A3输入框 {
+    text:u8[16384];
+    count:i32;
+    caret:i32;
+    anchor:i32;
+    caret_x:i32;
+    caret_y:i32;
+    first:i32;
+    starts:i32[16386];
+};
+
+// anchor 为选区起点加一，零表示未选择。剪贴板随窗口服务退出而销毁。
+u8 clip_text[16384];
+i32 clip_bytes=0;
+声明 selection_begin(edit:A3输入框*)->i32 {
+    如果(edit->anchor==0 || edit->anchor>edit->count+1) 返回 edit->caret;
+    返回 lower(edit->caret,edit->anchor-1);
+};
+声明 selection_end(edit:A3输入框*)->i32 {
+    如果(edit->anchor==0 || edit->anchor>edit->count+1) 返回 edit->caret;
+    返回 upper(edit->caret,edit->anchor-1);
+};
+声明 drop_selection(edit:A3输入框*)->void {
+    i32 a=selection_begin(edit),b=selection_end(edit);
+    如果(a<b) 内存.移动(edit->text+a,edit->text+b,usize(edit->count-b));
+    edit->count-=b-a;edit->caret=a;edit->anchor=0;
+};
+声明 A3_插入(edit:A3输入框*,src:u8*,bytes:i32)->bool {
+    如果(bytes<=0 || bytes>TEXT_BYTES-edit->count+selection_end(edit)-selection_begin(edit)) 返回 假;
+    drop_selection(edit);
+    i32 pos=edit->caret;
+    内存.移动(edit->text+pos+bytes,edit->text+pos,usize(edit->count-pos));
+    内存.复制(edit->text+pos,src,usize(bytes));
+    edit->caret+=bytes;
+    edit->count+=bytes;
+    返回 真;
+};
+
+声明 A3_输入框按键(edit:A3输入框*,key:u64)->bool {
+    i32 pos=edit->caret,n=edit->count;
+    i32 a=selection_begin(edit),b=selection_end(edit);
+    如果(key==KEY_SELECT_ALL){edit->anchor=1;edit->caret=n;返回 真;}
+    如果(key==KEY_SELECT_LEFT || key==KEY_SELECT_RIGHT){
+        如果(edit->anchor==0) edit->anchor=pos+1;
+        如果(key==KEY_SELECT_LEFT) edit->caret=UTF8_上个(edit->text,pos);
+        否则 edit->caret=pos+UTF8_长度(edit->text+pos,n-pos);
+        返回 真;
+    }
+    如果(key==KEY_COPY || key==KEY_CUT){
+        如果(a==b) 返回 假;
+        clip_bytes=b-a;内存.复制(clip_text,edit->text+a,usize(clip_bytes));
+        如果(key==KEY_CUT) drop_selection(edit);
+        返回 真;
+    }
+    如果(key==KEY_PASTE) 返回 A3_插入(edit,clip_text,clip_bytes);
+    如果((key==8 || key==KEY_DELETE) && a<b){drop_selection(edit);返回 真;}
+    如果(key==KEY_LEFT || key==KEY_RIGHT || key==KEY_HOME || key==KEY_END) edit->anchor=0;
+    如果(a<b && key==KEY_LEFT){edit->caret=a;返回 真;}
+    如果(a<b && key==KEY_RIGHT){edit->caret=b;返回 真;}
+    如果(key==KEY_LEFT) edit->caret=UTF8_上个(edit->text,pos);
+    又如果(key==KEY_RIGHT) edit->caret=pos+UTF8_长度(edit->text+pos,n-pos);
+    又如果(key==KEY_HOME) edit->caret=0;
+    又如果(key==KEY_END) edit->caret=n;
+    又如果(key==8 || key==KEY_DELETE){
+        如果(key==8 && pos==0) 返回 假;
+        如果(key==8) pos=UTF8_上个(edit->text,pos);
+        如果(pos>=n) 返回 假;
+        i32 bytes=UTF8_长度(edit->text+pos,n-pos);
+        内存.移动(edit->text+pos,edit->text+pos+bytes,usize(n-pos-bytes));
+        edit->count-=bytes;
+        edit->caret=pos;
+    } 又如果(key==10 || (key>=32 && key<=126)){
+        u8 c=u8(key);
+        返回 A3_插入(edit,&c,1);
+    } 否则 {返回 假;}
+    返回 真;
+};
+
+// 自动折行及显式换行均生成行首索引。末行恰好占满时在下一行显示插入点。
+声明 A3_输入框布局(edit:A3输入框*,columns:i32)->i32 {
+    i32 row=0,col=0,i=0;
+    edit->starts[0]=0;
+    假如(i<edit->count){
+        i32 bytes=UTF8_长度(edit->text+i,edit->count-i);
+        i32 cells=lower(bytes,2);
+        如果(col+cells>columns){
+            edit->starts[++row]=i;
+            col=0;
+        }
+        bool newline=edit->text[i]==10;
+        i+=bytes;
+        col+=cells;
+        如果(newline || col>=columns){
+            edit->starts[++row]=i;
+            col=0;
+        }
+    }
+    edit->starts[row+1]=edit->count;
+    返回 row+1;
+};
+
+声明 A3_输入框点位置(edit:A3输入框*,r:A3矩形*,x:i32,y:i32)->void {
+    edit->anchor=0;
+    i32 rows=A3_输入框布局(edit,r->w/10);
+    i32 row=edit->first+(r->y+r->h-1-y)/26;
+    如果(row>=rows){edit->caret=edit->count;返回;}
+    i32 end=edit->starts[row+1],pos=edit->starts[row],px=r->x;
+    假如(pos<end && edit->text[pos]!=10){
+        i32 bytes=UTF8_长度(edit->text+pos,end-pos);
+        i32 width=lower(bytes,2)*10;
+        如果(x<px+width/2) 跳出;
+        px+=width;
+        pos+=bytes;
+    }
+    edit->caret=pos;
+};
+
+i32 canvas_w=0,canvas_h=0;
+u8 canvas[2073600];
+编译期断言(CANVAS_W*CANVAS_H==2073600);
+i32 clip_l=0,clip_b=0,clip_r=0,clip_t=0;
+
+声明 lower(a:i32,b:i32)->i32 {如果(a<b) 返回 a;返回 b;};
+声明 upper(a:i32,b:i32)->i32 {如果(a>b) 返回 a;返回 b;};
+声明 limit(value:i32,lo:i32,hi:i32)->i32 {返回 lower(upper(value,lo),hi);};
+声明 A3_矩形(r:A3矩形*,x:i32,y:i32,w:i32,h:i32)->void {
+    r->x=x;r->y=y;r->w=w;r->h=h;
+};
+声明 A3_命中(r:A3矩形*,x:i32,y:i32)->bool {
+    返回 x>=r->x && x<r->x+r->w && y>=r->y && y<r->y+r->h;
+};
+声明 A3_设置焦点(list:A3控件*,count:u32,index:u32)->void {
+    循环(u32 i=0;i<count;i++){list[i].focus=i==index;}
+};
+声明 A3_命中控件(list:A3控件*,count:i32,win:u32,x:i32,y:i32)->i32 {
+    循环(i32 i=count-1;i>=0;i--){
+        如果(list[i].window==win && A3_命中(&list[i].box,x,y)) 返回 i;
+    }
+    返回 -1;
+};
+声明 A3_刷新区域(x:i32,y:i32,w:i32,h:i32)->void {
+    i32 l=upper(0,x),b=upper(0,y),r=lower(canvas_w,x+w),t=lower(canvas_h,y+h);
+    如果(l>=r || b>=t) 返回;
+    如果(clip_r==0){
+        clip_l=l;clip_b=b;clip_r=r;clip_t=t;
+    } 否则 {
+        clip_l=lower(clip_l,l);clip_b=lower(clip_b,b);
+        clip_r=upper(clip_r,r);clip_t=upper(clip_t,t);
+    }
+};
+
+声明 A3_提交等待(delay:u64)->u64 {
+    FrameUpdate frame;
+    usize addr=0;
+    如果(clip_r>clip_l){
+        frame.pixels=usize(canvas);
+        frame.x=u32(clip_l);
+        frame.y=u32(canvas_h-clip_t);
+        frame.width=u32(clip_r-clip_l);
+        frame.height=u32(clip_t-clip_b);
+        addr=usize(&frame);
+    }
+    clip_l=0;clip_r=0;clip_b=0;clip_t=0;
+    u64 event=request(SYS_FRAME_WAIT,addr,delay);
+    如果(event==CALL_ERROR) terminate(11);
+    返回 event;
+};
+
+声明 A3_点(x:i32,y:i32,gray:u8)->void {
+    如果(x>=clip_l && x<clip_r && y>=clip_b && y<clip_t)
+        canvas[(canvas_h-1-y)*canvas_w+x]=gray;
+};
+
+声明 A3_字行(x:i32,y:i32,mask:u64)->void {
+    如果(y<clip_b || y>=clip_t) 返回;
+    循环(i32 i=0;i<16;i++){
+        u8 v=u8(mask&15);
+        如果(v!=0) A3_点(x+i,y,u8(240+v));
+        mask=mask>>4;
+    }
+};
+
+声明 A3_字符(x:i32,y:i32,c:u8)->void {
+    如果(c<32 || c>126) c=63;
+    循环(i32 i=0;i<20;i++){
+        A3_字行(x-3,y+19-i,ui_ascii[(c-32)*20+i]);
+    }
+};
+
+声明 A3_短名称(x:i32,y:i32,text:u8*,width:i32)->void {
+    i32 n=width/10;
+    循环(i32 i=0;i<n && text[i]!=0;i++){
+        如果(i==n-1 && text[i+1]!=0){A3_字符(x+10*i,y+2,62);返回;}
+        A3_字符(x+10*i,y+2,text[i]);
+    }
+};
+
+// ASCII 字宽 10，汉字字宽 20。
+声明 A3_标签(x:i32,y:i32,text:u8*)->void {
+    假如(*text!=0){
+        u32 cp=*text;
+        text++;
+        如果(cp>=224 && cp<240 && (text[0]&192)==128 && (text[1]&192)==128){
+            cp=((cp&15)<<12)|((u32(text[0])&63)<<6)|(u32(text[1])&63);
+            text+=2;
+        }
+        如果(cp<128){
+            A3_字符(x,y+2,u8(cp));
+            x+=10;
+        } 否则 {
+            A3_宽字符(x,y,cp);
+            x+=20;
+        }
+    }
+};
+
+声明 A3_计时数字(x:i32,y:i32,digit:u32)->void {
+    循环(i32 j=0;j<56;j++){
+        usize index=digit*112+u32(j)*2;
+        A3_字行(x-16,y+55-j,ui_timer[index]);
+        A3_字行(x,y+55-j,ui_timer[index+1]);
+    }
+};
+
+声明 A3_填充(x:i32,y:i32,w:i32,h:i32,gray:u8)->void {
+    i32 left=upper(clip_l,x),right=lower(clip_r,x+w),top=lower(clip_t,y+h);
+    如果(left>=right) 返回;
+    循环(i32 j=upper(y,clip_b);j<top;j++){
+        内存.填充(canvas+(canvas_h-1-j)*canvas_w+left,gray,usize(right-left));
+    }
+};
+
+声明 A3_输入框绘制(edit:A3输入框*,c:A3控件*,hint:u8*)->void {
+    设 r:A3矩形* = &c->box;
+    i32 rows=A3_输入框布局(edit,r->w/10),visible=r->h/26;
+    i32 current=0;
+    假如(current+1<rows && edit->starts[current+1]<=edit->caret){current++;}
+    edit->first=limit(edit->first,upper(current-visible+1,0),lower(current,upper(0,rows-visible)));
+    i32 top=r->y+r->h-23;
+    如果(edit->count==0) A3_标签(r->x+6,top-2,hint);
+    循环(i32 row=edit->first;row<rows && row<edit->first+visible;row++){
+        i32 first=edit->starts[row];
+        i32 px=r->x,i=first;
+        假如(i<edit->starts[row+1]){
+            如果(i==edit->caret) edit->caret_x=px;
+            i32 bytes=UTF8_长度(edit->text+i,edit->count-i);
+            如果(i>=selection_begin(edit) && i<selection_end(edit)) A3_填充(px,top-2,10*lower(bytes,2),24,90);
+            如果(bytes==3) A3_宽字符(px,top-2,UTF8_三字节(edit->text+i));
+            又如果(edit->text[i]!=10) A3_字符(px,top,edit->text[i]);
+            i+=bytes;
+            px+=10*lower(bytes,2);
+        }
+        如果(c->focus && row==current){
+            如果(edit->caret==i) edit->caret_x=px;
+            edit->caret_y=top;
+            i32 pos=edit->caret_x;
+            如果(edit->caret==edit->count || edit->text[edit->caret]==10)
+                A3_填充(pos,top,2,20,255);
+            否则 A3_填充(pos-1,top,1,20,255);
+        }
+        top-=26;
+    }
+};
+
+// 实心黑色遮盖下层窗口；仅角点使用亚像素覆盖率。
+声明 A3_边框(r:A3矩形*,radius:i32,line:i32)->void {
+    i32 x=r->x,y=r->y,w=r->w,h=r->h;
+    u8 border=88,face=0;
+    如果(line>=2) border=89;
+    如果(radius<=10) face=90;
+    A3_填充(x,y+radius,w,h-2*radius,face);
+    A3_填充(x+radius,y,w-2*radius,h,face);
+    A3_填充(x,y+radius,line,h-2*radius,border);
+    A3_填充(x+w-line,y+radius,line,h-2*radius,border);
+    A3_填充(x+radius,y,w-2*radius,line,border);
+    A3_填充(x+radius,y+h-line,w-2*radius,line,border);
+    i32 inner=radius-line;
+    循环(i32 i=0;i<radius;i++){
+        循环(i32 j=0;j<radius;j++){
+            i32 dx=2*(radius-i)-1,dy=2*(radius-j)-1;
+            i32 d=dx*dx+dy*dy;
+            如果(d>4*radius*(radius+1)) 继续;
+            i32 outside=4*radius*(radius+1)-d;
+            i32 inside=d-4*inner*(inner-1);
+            u8 a=u8(limit(lower(outside*32/radius,inside*32/inner),0,255));
+            如果(a>=96) a=border;否则 a=face;
+            A3_点(x+i,y+j,a);
+            A3_点(x+w-1-i,y+j,a);
+            A3_点(x+i,y+h-1-j,a);
+            A3_点(x+w-1-i,y+h-1-j,a);
+        }
+    }
+};
+
+声明 A3_按钮(c:A3控件*,text:u8*,width:i32,pressed:bool)->void {
+    设 r:A3矩形* = &c->box;
+    i32 edge=1;
+    如果(c->focus) edge=2;
+    如果(pressed) edge=3;
+    A3_边框(r,8,edge);
+    A3_标签(r->x+(r->w-width)/2,r->y+(r->h-24)/2,text);
+};

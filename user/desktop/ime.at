@@ -1,0 +1,322 @@
+// 组合串不进入正文，确认时一次写入完整候选。表中每个候选末字带最高位。
+bool chinese=假,ime_full=假;
+u8 spelling[21];
+u32 spelled=0,matched=0,ime_page=0,ime_pages=0,choices=0;
+u32 choice_at[5];
+u32 ranking[512],scores[512];
+i32 choice_w=0;
+A3矩形 candidates;
+u8 dictionary[16385];
+u32 dict_size=0;
+声明 read_dictionary()->void {
+    dict_size=0;
+    u32 uid=u32(request(SYS_ACCOUNT,0,0));
+    如果(uid<1 || uid>4) 返回;
+    FileStream src;
+    内存.复制(src.name,转换(u8*,"ime1.txt"),9);src.name[3]=u8(48+uid);
+    循环(u32 i=0;i<FS_SLOTS;i++){
+        设 f:FileInfo* = &files.items[i];
+        如果(f->owner!=uid || (f->flags&(IN_BIN|IS_DIR))!=0 || f->bytes>TEXT_BYTES ||
+           内存.读64(f->name)!=内存.读64(src.name) || f->name[8]!=0) 继续;
+        src.addr=usize(dictionary);src.length=TEXT_BYTES;
+        u64 size=request(SYS_STREAM,usize(&src),0);
+        如果(size<=TEXT_BYTES){dict_size=u32(size);dictionary[dict_size]=0;}
+        返回;
+    }
+};
+
+声明 learn_choice(index:u32)->void {
+    u32 start=(u32(request(SYS_ACCOUNT,0,0))-1)*7;
+    如果(start>=28) 返回;
+    u32 victim=start,score=1;
+    循环(u32 i=start;i<start+7;i++){
+        u32 item=settings.learned[i];
+        如果((item&65535)==index+1){
+            score=item>>16;
+            如果(score<65535) score++;
+            victim=i;跳出;
+        }
+        如果(item<settings.learned[victim]) victim=i;
+    }
+    settings.learned[victim]=(score<<16)|(index+1);
+    write_settings();
+};
+声明 candidate_rank(index:u32,count:u32,base:u32)->void {
+    u32 score=0;
+    如果(base<28){
+        循环(u32 i=base;i<base+7;i++){
+            如果((settings.learned[i]&65535)==index+1) score=settings.learned[i]>>16;
+        }
+    }
+    假如(count>0 && scores[count-1]<score){
+        ranking[count]=ranking[count-1];scores[count]=scores[count-1];count--;
+    }
+    ranking[count]=index;scores[count]=score;
+};
+// 词表每行“小写拼音 空格 汉字”。只使用当前 UID 所有的词表，精确匹配优先于内置候选。
+声明 personal_words()->u32 {
+    u32 count=0,at=0;
+    假如(at<dict_size && count<128){
+        u32 line=at;
+        假如(at<dict_size && dictionary[at]!=10){at++;}
+        u32 end=at;at++;
+        如果(end>line && dictionary[end-1]==13) end--;
+        如果(end<=line+spelled+1 || dictionary[line+spelled]!=32) 继续;
+        u32 j=0;
+        假如(j<spelled && dictionary[line+j]==spelling[j]){j++;}
+        如果(j<spelled) 继续;
+        u32 start=line+spelled+1,bytes=end-start;
+        如果(bytes>30 || bytes%3!=0) 继续;
+        j=start;
+        假如(j<end && UTF8_长度(dictionary+j,3)==3){
+            u32 cp=UTF8_三字节(dictionary+j);
+            如果(cp<0x4e00 || cp>0x9fff) 跳出;
+            j+=3;
+        }
+        如果(j!=end) 继续;
+        ranking[count]=0x80000000|(start<<8)|bytes;
+        scores[count++]=65536;
+        choice_w=upper(choice_w,40+20*i32(bytes/3));
+    }
+    返回 count;
+};
+
+声明 ime_editor()->A3输入框* {
+    如果(active==NOTES) 返回 &note;
+    如果(active==FILES && file_mode==EDIT_MODE) 返回 &buffer;
+    返回 空;
+};
+
+声明 match_spelling(first:u32,end:u32)->u32 {
+    u32 lo=0,hi=IME_KEYS;
+    假如(lo<hi){
+        u32 mid=(lo+hi)/2,start=ime_offsets[mid],j=0;
+        假如(first+j<end && spelling[first+j]==ime_keys[start+j]){j++;}
+        u8 c=0;
+        如果(first+j<end) c=spelling[first+j];
+        如果(c==ime_keys[start+j]) 返回 mid;
+        如果(c>ime_keys[start+j]) lo=mid+1;
+        否则 hi=mid;
+    }
+    返回 IME_KEYS;
+};
+
+// 优先完整词组，否则选后缀仍可切分的最长前缀。组合串最多 20 个字母。
+声明 first_word()->u32 {
+    matched=spelled;
+    u32 key=match_spelling(0,spelled);
+    如果(key!=IME_KEYS) 返回 key;
+    bool valid[21];
+    valid[spelled]=真;
+    循环(i32 pos=i32(spelled)-1;pos>=0;pos--){
+        循环(u32 end=spelled;end>u32(pos);end--){
+            如果(!valid[end]) 继续;
+            key=match_spelling(u32(pos),end);
+            如果(key==IME_KEYS) 继续;
+            如果(pos==0){matched=end;返回 key;}
+            valid[pos]=真;
+            跳出;
+        }
+    }
+    返回 IME_KEYS;
+};
+
+声明 invalidate_ime()->void {
+    A3_刷新区域(candidates.x,candidates.y,candidates.w,candidates.h);
+};
+
+声明 clear_ime()->void {
+    如果(spelled!=0) invalidate_ime();
+    spelled=0;
+    spelling[0]=0;
+    ime_full=假;
+};
+
+声明 toggle_ime()->void {
+    clear_ime();
+    chinese=!chinese;
+    A3_刷新区域(0,0,canvas_w,BAR);
+    如果(tray) redraw();
+};
+
+声明 ime_layout(edit:A3输入框*)->void {
+    invalidate_ime();
+    spelling[spelled]=0;
+    ime_full=假;
+    如果(spelled==0) 返回;
+    u32 key=first_word(),count=0;
+    choices=0;
+    ime_pages=0;
+    choice_w=60;
+    count=personal_words();
+    如果(count!=0 && matched!=spelled){key=IME_KEYS;matched=spelled;}
+    u32 base=(u32(request(SYS_ACCOUNT,0,0))-1)*7;
+    如果(key<IME_KEYS){
+        u32 start=ime_starts[key],end=ime_starts[key+1];
+        i32 length=0;
+        循环(u32 i=start;i<end;i++){
+            length++;
+            如果((ime_items[i]&32768)!=0){
+                choice_w=upper(choice_w,40+20*length);
+                如果(count<512){candidate_rank(i+1-u32(length),count,base);count++;}
+                length=0;
+            }
+        }
+    } 又如果(spelled>=3 && count==0){
+        // 未输入完的词组按前缀联想；不抢占已能切分的精确输入。
+        matched=spelled;
+        循环(u32 j=0;j<IME_KEYS && count<512;j++){
+            u32 pos=ime_offsets[j],k=0;
+            假如(k<spelled && ime_keys[pos+k]==spelling[k]){k++;}
+            如果(k!=spelled || ime_keys[pos+k]==0 || (ime_items[ime_starts[j]]&32768)!=0) 继续;
+            candidate_rank(ime_starts[j],count,base);count++;
+            choice_w=120;
+        }
+    }
+    u32 per_page=u32(upper(1,lower(5,(canvas_w-36)/choice_w)));
+    ime_pages=(count+per_page-1)/per_page;
+    循环(u32 rank=ime_page*per_page;rank<count && choices<per_page;rank++){
+        choice_at[choices++]=ranking[rank];
+    }
+    i32 w=upper(300,i32(choices)*choice_w+24);
+    如果(ime_pages>1) w=lower(canvas_w-12,upper(w,i32(spelled)*10+146));
+    candidates.w=w;
+    position_ime(edit);
+    invalidate_ime();
+};
+
+声明 position_ime(edit:A3输入框*)->void {
+    i32 w=candidates.w;
+    i32 x=limit(edit->caret_x-12,6,canvas_w-w-6),y=edit->caret_y-92;
+    如果(y<BAR) y=lower(canvas_h-88,edit->caret_y+28);
+    A3_矩形(&candidates,x,y,w,82);
+};
+
+声明 ime_commit(edit:A3输入框*,text:u8*,bytes:i32,used:u32)->void {
+    如果(!A3_插入(edit,text,bytes)){
+        ime_full=真;
+        invalidate_ime();
+        返回;
+    }
+    如果(used<spelled){
+        spelled-=used;
+        内存.移动(spelling,spelling+used,spelled);
+        ime_page=0;
+        ime_layout(edit);
+        redraw();
+    } 否则 clear_ime();
+    如果(active==FILES) file_message=空;
+    invalidate(active);
+};
+
+声明 choose_word(edit:A3输入框*,index:u32)->void {
+    如果(index>=choices) 返回;
+    u8 word[12];
+    i32 bytes=0;
+    u32 i=choice_at[index];
+    如果((i&0x80000000)!=0){
+        ime_commit(edit,dictionary+((i>>8)&65535),i32(i&255),spelled);返回;
+    }
+    假如(bytes<12){
+        u32 unit=ime_items[i++];
+        UTF8_写汉字(word+bytes,ime_codes[unit&32767]);
+        bytes+=3;
+        如果((unit&32768)!=0){
+            u32 selected_word=choice_at[index];
+            bool useful=choices>1 || ime_pages>1;
+            ime_commit(edit,word,bytes,matched);
+            如果(useful && !ime_full) learn_choice(selected_word);
+            返回;
+        }
+    }
+};
+
+声明 ime_turn(edit:A3输入框*,next:bool)->void {
+    如果(ime_pages<2) 返回;
+    如果(next) ime_page=(ime_page+1)%ime_pages;
+    否则 ime_page=(ime_page+ime_pages-1)%ime_pages;
+    ime_layout(edit);
+};
+
+声明 ime_key(key:u64)->bool {
+    设 edit:A3输入框* = ime_editor();
+    如果(!chinese || edit==空) 返回 假;
+    如果(key>=97 && key<=122){
+        如果(spelled<20) spelling[spelled++]=u8(key);
+        ime_page=0;
+        ime_layout(edit);
+        返回 真;
+    }
+    如果(spelled==0){
+        设 keys:u8* = 转换(u8*,",.!?/;:()");
+        设 marks:u8* = 转换(u8*,"，。！？、；：（）");
+        循环(u32 i=0;keys[i]!=0;i++){
+            如果(key!=keys[i]) 继续;
+            ime_commit(edit,marks+i*3,3,0);
+            返回 真;
+        }
+        返回 假;
+    }
+    如果(key==8){
+        spelled--;
+        ime_page=0;
+        ime_layout(edit);
+    } 又如果(key==KEY_DELETE) clear_ime();
+    又如果(key==KEY_LEFT || key==KEY_UP || key==45) ime_turn(edit,假);
+    又如果(key==KEY_RIGHT || key==KEY_DOWN || key==61) ime_turn(edit,真);
+    又如果(key==10) ime_commit(edit,spelling,i32(spelled),spelled);
+    又如果(key==32) choose_word(edit,0);
+    又如果(key>=49 && key<=53) choose_word(edit,u32(key-49));
+    返回 真;
+};
+
+声明 ime_pointer()->bool {
+    如果(spelled==0) 返回 假;
+    设 edit:A3输入框* = ime_editor();
+    如果(edit==空 || !A3_命中(&candidates,pointer_x,pointer_y)){
+        clear_ime();
+        返回 假;
+    }
+    i32 x=pointer_x-candidates.x-12,y=pointer_y-candidates.y;
+    i32 right=candidates.x+candidates.w-pointer_x;
+    如果(y>=42 && right<=68) ime_turn(edit,right<=36);
+    如果(y<42 && x>=0) choose_word(edit,u32(x/choice_w));
+    返回 真;
+};
+
+声明 draw_ime()->void {
+    position_ime(ime_editor());
+    A3_边框(&candidates,10,1);
+    i32 x=candidates.x+12,y=candidates.y+10,right=candidates.x+candidates.w;
+    A3_标签(x,y+36,spelling);
+    如果(matched<spelled) A3_填充(x,y+35,i32(matched)*10,1,255);
+    如果(ime_pages>1){
+        如果(candidates.w>=i32(spelled)*10+146){
+            decimal(right-104,y+36,ime_page+1);
+            A3_字符(right-102,y+38,47);
+            decimal(right-70,y+36,ime_pages);
+        }
+        A3_字符(right-58,y+38,60);
+        A3_字符(right-24,y+38,62);
+    }
+    如果(ime_full){A3_标签(x,y,local_label(转换(u8*,"剩余空间不足"),转换(u8*,"Not enough space")));返回;}
+    如果(choices==0){A3_标签(x,y,local_label(转换(u8*,"回车输入原文"),转换(u8*,"Enter: keep spelling")));返回;}
+    循环(u32 i=0;i<choices;i++){
+        A3_字符(x,y+2,u8(49+i));
+        i32 pos=x+18;
+        u32 j=choice_at[i],unit=0;
+        如果((j&0x80000000)!=0){
+            u32 first=(j>>8)&65535;
+            循环(u32 k=0;k<(j&255);k+=3){
+                A3_宽字符(pos,y,UTF8_三字节(dictionary+first+k));pos+=20;
+            }
+            x+=choice_w;继续;
+        }
+        若 {
+            unit=ime_items[j++];
+            A3_宽字符(pos,y,ime_codes[unit&32767]);
+            pos+=20;
+        } 假如((unit&32768)==0);
+        x+=choice_w;
+    }
+};

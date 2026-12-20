@@ -1,0 +1,31 @@
+导入.文件("glyph_cache.at");
+
+声明 load_glyph_block(block:u32,data:u8*)->u64 {
+    返回 request(SYS_ASSET,usize(data),block);
+};
+
+// 界面固定字形仍在镜像内，只有其余汉字才查询程序盘。
+声明 A3_宽字符(x:i32,y:i32,cp:u32)->void {
+    如果(x>=clip_r || x+20<=clip_l || y>=clip_t || y+24<=clip_b) 返回;
+    u32 lo=0,hi=UI_CHARS;
+    假如(lo<hi){
+        u32 mid=(lo+hi)/2;
+        如果(ui_codes[mid]<cp) lo=mid+1;
+        否则 hi=mid;
+    }
+    如果(lo<UI_CHARS && ui_codes[lo]==cp){
+        循环(u32 j=0;j<24;j++){
+            usize index=lo*48+j*2;
+            A3_字行(x-6,y+23-i32(j),ui_han[index]);
+            A3_字行(x+10,y+23-i32(j),ui_han[index+1]);
+        }
+        返回;
+    }
+    设 mask:u8* = A3_字形资源(cp);
+    如果(mask==空){A3_字符(x+5,y+2,63);返回;}
+    循环(i32 row=0;row<24;row++){
+        A3_字行(x,y+23-row,内存.读64(mask));
+        A3_字行(x+16,y+23-row,内存.读16(mask+8));
+        mask+=10;
+    }
+};

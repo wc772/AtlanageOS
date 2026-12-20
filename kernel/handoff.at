@@ -1,0 +1,43 @@
+声明 page_range(addr:usize,size:usize)->bool {
+    返回 addr!=0 && addr%PAGE_BYTES==0 && size%PAGE_BYTES==0 && addr+size>addr;
+};
+
+// 页池初始化和切换页表期间保留的启动区。
+声明 reserved(info:BootInfo*,kind:u32,start:usize,size:usize)->bool {
+    设 map:u8* = 转换(u8*,info->map);
+    循环(usize i=0;i<info->map_bytes;i+=info->descriptor_bytes){
+        如果(内存.读32(map+i)!=kind) 继续;
+        usize base=内存.读64(map+i+8),pages=内存.读64(map+i+24);
+        如果(base<=start && pages<0x10000000000000 && base+pages*PAGE_BYTES>=start+size)
+            返回 真;
+    }
+    返回 假;
+};
+
+声明 valid_handoff(info:BootInfo*,frame:usize,pc:usize)->bool {
+    如果(info==空 || usize(info)%PAGE_BYTES!=0 || info->magic!=BOOT_MAGIC ||
+       info->version!=BOOT_VERSION || info->bytes!=布局.大小(BootInfo) ||
+       info->log_bytes==0 || info->log_bytes>=LOG_LIMIT || info->log[info->log_bytes]!=0)
+        返回 假;
+    如果(!page_range(info->stack,info->stack_bytes) || info->stack_bytes!=STACK_PAGES*PAGE_BYTES ||
+       frame<info->stack || frame>=info->stack+info->stack_bytes ||
+       !page_range(info->image,info->image_bytes) || info->image_bytes>IMAGE_LIMIT ||
+       pc<info->image || pc>=info->image+info->image_bytes) 返回 假;
+    如果(!page_range(info->map,info->map_capacity) || info->map_capacity>MAP_LIMIT ||
+       info->descriptor_version!=1 || info->descriptor_bytes<40 ||
+       info->map_bytes<info->descriptor_bytes || info->map_bytes>info->map_capacity ||
+       info->map_bytes%info->descriptor_bytes!=0) 返回 假;
+    如果(info->fb.base!=0 && (!valid_fb(&info->fb) || info->ticks_per_ms<1000 ||
+        info->ticks_per_ms>20000000)) 返回 假;
+    如果(info->ap_page!=0 && (info->ap_page!=0x8000 ||
+       !reserved(info,2,info->ap_page,PAGE_BYTES))) 返回 假;
+    如果(info->media_kind>4 || (info->media_kind==0)!=(info->programs_base==0) ||
+       (info->media_kind==1)!=(info->live_base!=0)) 返回 假;
+    如果(info->programs_base!=0 && (!page_range(info->programs_base,PROGRAM_MAPPING) ||
+       !reserved(info,2,info->programs_base,PROGRAM_MAPPING))) 返回 假;
+    如果(info->live_base!=0 && (!page_range(info->live_base,LIVE_MAPPING) ||
+       !reserved(info,2,info->live_base,LIVE_MAPPING))) 返回 假;
+    返回 reserved(info,1,info->image,info->image_bytes) &&
+         reserved(info,2,info->stack,info->stack_bytes) &&
+         reserved(info,2,usize(info),PAGE_BYTES) && reserved(info,2,info->map,info->map_capacity);
+};

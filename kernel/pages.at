@@ -1,0 +1,93 @@
+// 单核启动页池。两个位图分别标记空闲页和可归还的分配，均为零时表示保留。
+预处理.有 PAGE_LIMIT 1048576
+预处理.有 FIRST_PAGE 256
+u64 free_bits[16384];
+u64 owned_bits[16384];
+usize free_count=0;
+usize scan_word=FIRST_PAGE/64;
+
+声明 intersects(base:usize,size:usize,start:usize,end:usize)->bool {
+    返回 base<end && start<base+size;
+};
+
+声明 usable_range(info:BootInfo*,start:usize,end:usize)->bool {
+    返回 !intersects(info->image,info->image_bytes,start,end) &&
+         !intersects(info->stack,info->stack_bytes,start,end) &&
+         !intersects(usize(info),PAGE_BYTES,start,end) &&
+         !intersects(info->map,info->map_capacity,start,end) &&
+         (info->fb.base==0 || !intersects(info->fb.base,info->fb.bytes,start,end));
+};
+
+声明 pages_init(info:BootInfo*)->bool {
+    设 map:u8* = 转换(u8*,info->map);
+    循环(usize pos=0;pos<info->map_bytes;pos+=info->descriptor_bytes){
+        设 d:u8* = map+pos;
+        如果(内存.读32(d)!=7 || (内存.读64(d+32)&0x8000000000000000)!=0) 继续;
+        usize addr=内存.读64(d+8),count=内存.读64(d+24);
+        如果(addr%PAGE_BYTES!=0 || count==0 || count>(0xffffffffffffffff-addr)/PAGE_BYTES)
+            返回 假;
+        usize first=addr/PAGE_BYTES,last=first+count;
+        如果(first<FIRST_PAGE) first=FIRST_PAGE;
+        如果(last>PAGE_LIMIT) last=PAGE_LIMIT;
+        如果(first>=last) 继续;
+        如果(!usable_range(info,first*PAGE_BYTES,last*PAGE_BYTES)) 返回 假;
+        循环(usize n=first;n<last;n++){
+            u64 bit=u64(1)<<(n%64);
+            如果((free_bits[n/64]&bit)!=0) 返回 假;
+            free_bits[n/64]|=bit;
+            free_count++;
+        }
+    }
+    返回 free_count>0;
+};
+
+声明 page_alloc()->usize {
+    如果(free_count==0) 返回 0;
+    假如(scan_word<PAGE_LIMIT/64 && free_bits[scan_word]==0){scan_word++;}
+    如果(scan_word==PAGE_LIMIT/64) 返回 0;
+    usize index=0;
+    u64 bit=1;
+    假如((free_bits[scan_word]&bit)==0){
+        bit=bit<<1;
+        index++;
+    }
+    free_bits[scan_word]^=bit;
+    owned_bits[scan_word]|=bit;
+    free_count--;
+    usize addr=(scan_word*64+index)*PAGE_BYTES;
+    内存.清零(转换(p,addr),PAGE_BYTES);
+    返回 addr;
+};
+
+声明 page_free(addr:usize)->bool {
+    usize n=addr/PAGE_BYTES,word=n/64;
+    如果(addr%PAGE_BYTES!=0 || n<FIRST_PAGE || n>=PAGE_LIMIT) 返回 假;
+    u64 bit=u64(1)<<(n%64);
+    如果((owned_bits[word]&bit)==0) 返回 假;
+    owned_bits[word]^=bit;
+    free_bits[word]|=bit;
+    如果(word<scan_word) scan_word=word;
+    free_count++;
+    返回 真;
+};
+
+声明 pages_check(info:BootInfo*)->bool {
+    usize initial=free_count;
+    usize sample[70];
+    循环(usize i=0;i<70;i++){
+        usize addr=page_alloc();
+        如果(addr==0 || !usable_range(info,addr,addr+PAGE_BYTES)) 返回 假;
+        sample[i]=addr;
+        内存.易失写64(转换(p,addr+PAGE_BYTES-8),i+1);
+    }
+    如果(free_count+70!=initial || page_free(0) || page_free(info->image) ||
+       page_free(info->map) || page_free(info->stack) || page_free(usize(info)) ||
+       page_free(sample[0]+1)) 返回 假;
+    循环(i=0;i<70;i++){
+        如果(内存.易失读64(转换(p,sample[i]+PAGE_BYTES-8))!=i+1 ||
+           !page_free(sample[i]) || page_free(sample[i])) 返回 假;
+    }
+    usize again=page_alloc();
+    返回 again==sample[0] && 内存.易失读64(转换(p,again+PAGE_BYTES-8))==0 &&
+         page_free(again) && free_count==initial;
+};

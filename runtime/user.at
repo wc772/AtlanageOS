@@ -1,0 +1,18 @@
+导入.文件("calls.at");
+
+// win64: RCX=调用号，RDX/R8=参数，RAX=结果。
+裸函数 声明 request(op:u64,a:u64,b:u64)->u64 {
+    汇编("int 0x80\nret");
+};
+不返回 声明 terminate(status:u64)->void {
+    request(SYS_EXIT,status,0);
+    调试.故障(1);
+};
+声明 receive(peer:u64)->u64 {
+    u64 value=request(SYS_RECV,peer,0);
+    如果(value==CALL_ERROR) terminate(2);
+    返回 value;
+};
+声明 send(peer:u64,value:u64)->void {
+    如果(request(SYS_SEND,peer,value)!=0) terminate(3);
+};

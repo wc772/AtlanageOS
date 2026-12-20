@@ -1,0 +1,15 @@
+导入.文件("../runtime/user.at");
+
+// 客户端只提交由对端回复的采样值，校验匹配后休眠至下一秒。
+入口 不返回 声明 pulse_main()->void {
+    如果(request(SYS_SELF,0,0)!=PULSE_PID) terminate(1);
+    u64 seq=0;
+    假如(真){
+        seq=(seq+1)&65535;
+        send(CLOCK_PID,seq);
+        u64 reply=receive(CLOCK_PID);
+        如果((reply&65535)!=seq || request(SYS_REPORT,reply,0)!=0) terminate(4);
+        如果(seq==1) request(SYS_SLEEP,10,0);
+        否则 request(SYS_SLEEP,100-(reply>>16)%100,0);
+    }
+};

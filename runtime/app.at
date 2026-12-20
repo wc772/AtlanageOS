@@ -1,0 +1,36 @@
+导入.文件("user.at");
+
+// 线程入口用 terminate 返回状态；锁竞争时让出一个时钟片。
+声明 mutex_lock(lock:u64*)->void {
+    假如(真){
+        u64 expected=0;
+        如果(原子.比较交换(lock,&expected,1)) 返回;
+        request(SYS_SLEEP,1,0);
+    }
+};
+声明 mutex_unlock(lock:u64*)->void {
+    u64 expected=1;
+    如果(!原子.比较交换(lock,&expected,0)) terminate(98);
+};
+
+声明 print_bytes(text:u8*,n:usize)->void {
+    如果(n!=0 && request(SYS_PRINT,usize(text),n)!=n) terminate(90);
+};
+声明 print_text(text:u8*)->void {
+    usize n=0;
+    假如(text[n]!=0){n++;}
+    print_bytes(text,n);
+};
+声明 print_int(value:i64)->void {
+    u8 buf[24];
+    usize pos=23;
+    u64 n=u64(value);
+    如果(value<0) n=u64(-(value+1))+1;
+    若 {
+        pos--;
+        buf[pos]=u8(48+n%10);
+        n=n/10;
+    } 假如(n!=0);
+    如果(value<0){pos--;buf[pos]=45;}
+    print_bytes(buf+pos,23-pos);
+};

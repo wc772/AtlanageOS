@@ -1,0 +1,62 @@
+导入.文件("../pe_header.at");
+
+// 仅处理 DIR64 和对齐填充。重定位目标限已加载段，排除重定位表。
+声明 relocate(pe:PeHeader*,base:u8*)->bool {
+    usize first=pe->dirs[5].rva,end=first+pe->dirs[5].bytes;
+    usize pos=first,previous=0;
+    设 sections:Section* = 转换(Section*,pe+1);
+    u32 index=0;
+    bool entry_fixed=假;
+    假如(pos<end){
+        如果(end-pos<8) 返回 假;
+        usize page=内存.读32(base+pos),block=内存.读32(base+pos+4);
+        如果(page%PAGE_BYTES!=0 || block<8 || block%4!=0 || block>end-pos) 返回 假;
+        usize next=pos+block;
+        pos+=8;
+        假如(pos<next){
+            u16 item=内存.读16(base+pos);
+            pos+=2;
+            如果(item>>12==0) 继续;
+            usize target=page+(item&4095);
+            如果(item>>12!=10 || target<pe->header_bytes || target<previous ||
+               target+8>pe->image_bytes || (target<end && target+8>first)) 返回 假;
+            假如(index<pe->section_count && target>=sections[index].rva+sections[index].size){
+                index++;
+            }
+            如果(index==pe->section_count || target<sections[index].rva ||
+               target+8>sections[index].rva+sections[index].size ||
+               target+8>usize(sections[index].rva)+sections[index].raw_bytes) 返回 假;
+            previous=target+8;
+            usize rva=内存.读64(base+target)-pe->preferred;
+            如果(rva>=pe->image_bytes) 返回 假;
+            如果(rva==pe->entry) entry_fixed=真;
+            内存.写64(base+target,usize(base)+rva);
+        }
+    }
+    // AT-V2 总是保留指向入口的 aos_image_entry。
+    返回 entry_fixed;
+};
+
+声明 load_pe(boot:BootServices*,file:u8*,length:usize,info:BootInfo*)->usize {
+    设 pe:PeHeader* = pe_header(file,length);
+    如果(pe==空) 返回 0;
+    usize addr=0;
+    如果(boot->alloc(0,EFI_LOADER_CODE,pe->image_bytes/PAGE_BYTES,&addr)!=0) 返回 0;
+    设 base:u8* = 转换(u8*,addr);
+    内存.清零(base,pe->image_bytes);
+    内存.复制(base,file,pe->header_bytes);
+    设 sections:Section* = 转换(Section*,pe+1);
+    循环(u32 i=0;i<pe->section_count;i++){
+        设 s:Section* = &sections[i];
+        usize n=s->raw_bytes;
+        如果(n>s->size) n=s->size;
+        如果(n!=0) 内存.复制(base+s->rva,file+s->raw,n);
+    }
+    如果(!relocate(pe,base)){
+        boot->free_pages(addr,pe->image_bytes/PAGE_BYTES);
+        返回 0;
+    }
+    info->image=addr;
+    info->image_bytes=pe->image_bytes;
+    返回 addr+pe->entry;
+};

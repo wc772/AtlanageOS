@@ -1,0 +1,97 @@
+BootInfo* power_info=空;
+u16 sleep_port=0;
+u32 saved_pci[9][8];
+声明 power_pci(save:bool)->void {
+    循环(u32 slot=1;slot<=8;slot++){
+        如果(slot!=1 && slot<5) 继续;
+        u32 id=pci_read(slot,0);
+        如果(id==0xffffffff) 继续;
+        如果(save){
+            saved_pci[slot][0]=id;saved_pci[slot][1]=pci_read(slot,4)&65535;
+            循环(u32 i=0;i<6;i++){saved_pci[slot][i+2]=pci_read(slot,16+i*4);}
+        } 又如果(saved_pci[slot][0]==id){
+            不安全 {
+                u32 base=0x80000000|(slot<<11);
+                硬件.写端口32(0xcf8,base+4);硬件.写端口16(0xcfc,0);
+                循环(u32 j=0;j<6;j++){
+                    硬件.写端口32(0xcf8,base+16+j*4);
+                    硬件.写端口32(0xcfc,saved_pci[slot][j+2]);
+                }
+                硬件.写端口32(0xcf8,base+4);硬件.写端口16(0xcfc,u16(saved_pci[slot][1]));
+            }
+        }
+    }
+};
+声明 power_call(mode:usize)->u64 {
+    如果(pci_read(31,0)!=0x29188086 || mode<1 || mode>3) 返回 CALL_ERROR;
+    u16 port=u16(pci_read(31,64)&0xff80);
+    如果(port<0x400 || !block_io(&data_disk,BLK_FLUSH,0,空)) 返回 CALL_ERROR;
+    如果(mode==3){
+        如果(dual || usb_online || power_info==空 || power_info->facs==0 || power_info->ap_page!=0x8000 ||
+           pci_read(1,0)!=0x11111234) 返回 CALL_ERROR;
+        sleep_port=port;返回 0;
+    }
+    serial_value(转换(u8*,"POWER:"),mode);
+    不安全 {
+        如果(mode==1) 硬件.写端口16(u16(port+4),0x2000);
+        否则 硬件.写端口8(0xcf9,6);
+    }
+    返回 CALL_ERROR;
+};
+
+声明 vga_reg(index:u16,value:u16)->void {
+    不安全 {硬件.写端口16(0x1ce,index);硬件.写端口16(0x1cf,value);}
+};
+不返回 声明 wake_kernel()->void {
+    serial_init();
+    serial_print(转换(u8*,"POWER:WAKE\r\n"));
+    设 info:BootInfo* = power_info;
+    install_tables();
+    设 slot:u64* = page_slot(info->ap_page,假);
+    *slot=info->ap_page|RAM_RW|1;
+    不安全 {硬件.写CR3(kernel_cr3);}
+    内存.写32(转换(p,info->facs+12),0);
+    power_pci(假);
+    不安全 {
+        硬件.读端口8(0x3da);
+        硬件.写端口8(0x3c0,0x20);
+    }
+    vga_reg(4,0);vga_reg(1,u16(info->fb.width));vga_reg(2,u16(info->fb.height));
+    vga_reg(3,32);vga_reg(6,u16(info->fb.stride));vga_reg(4,0x41);
+    key_in=0;key_out=0;shift_keys=0;ctrl_keys=0;extended_key=假;
+    mouse_index=0;
+    ps2_write(0x64,0xae);
+    ps2_write(0x64,0x60);ps2_write(0x60,0x47);
+    ps2_write(0x60,0xf4);ps2_reply(假);
+    如果(!irq_init()) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:RESUME_IRQ"));
+    如果(!mount_disks(info)) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:RESUME_DISK"));
+    audio_init();network_init();
+    scheduling=真;
+    serial_print(转换(u8*,"POWER:RESUMED\r\n"));
+    login_screen(&info->fb);
+    system_main(info);
+};
+声明 suspend_system()->void {
+    设 info:BootInfo* = power_info;
+    设 page:u8* = 转换(u8*,info->ap_page);
+    不安全 {硬件.关中断();}
+    scheduling=假;
+    power_pci(真);
+    内存.清零(page,4096);
+    内存.复制(page,ap_code,AP_BYTES);
+    内存.写64(page+0xfe0,kernel_cr3);
+    内存.写64(page+0xfe8,info->stack+info->stack_bytes);
+    内存.写64(page+0xff0,usize(&wake_kernel));
+    内存.写32(转换(p,info->facs+12),0x8000);
+    内存.写64(转换(p,info->facs+24),0);
+    设 slot:u64* = page_slot(info->ap_page,假);
+    *slot=info->ap_page|1;
+    u16 port=sleep_port;sleep_port=0;
+    serial_print(转换(u8*,"POWER:SUSPENDING\r\n"));
+    不安全 {
+        硬件.写CR3(kernel_cr3);
+        硬件.写端口16(port,0x8000);
+        硬件.写端口16(u16(port+4),0x2400);
+        假如(真){硬件.停机();}
+    }
+};

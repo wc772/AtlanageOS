@@ -1,0 +1,107 @@
+// RBX 保存运行时表，RSI 指向当前帧；函数引用和分支最后统一做 rel32 链接。
+u8 executable[131072];
+u8* body=空;
+u32 out_pos=0,strings=65536;
+u32 code_pos[8193],branch_pos[8192];
+声明 emit_byte(v:u8)->void {
+    如果(out_pos>=strings) diagnose(转换(u8*,"Native code too large"));
+    body[out_pos++]=v;
+};
+声明 emit_word(v:u32)->void {
+    循环(u32 i=0;i<4;i++){emit_byte(u8(v>>(i*8)));}
+};
+声明 ins3(a:u8,b:u8,c:u8)->void {emit_byte(a);emit_byte(b);emit_byte(c);};
+声明 slot_inst(op:u8,reg:u8,index:u32)->void {
+    如果(index>=FRAME_SLOTS) diagnose(转换(u8*,"Native stack limit"));
+    ins3(0x48,op,reg);emit_word(index*8);
+};
+声明 edx(n:u32)->void {emit_byte(0xba);emit_word(n);};
+声明 r8d(n:u32)->void {emit_byte(0x41);emit_byte(0xb8);emit_word(n);};
+声明 helper(n:u8)->void {ins3(0xff,0x53,u8(n*8));};
+声明 compile_native()->void {
+    usize size=request(SYS_PUBLISH,usize(executable),0);
+    如果(size<65536 || size>MAX_FILE_BYTES) diagnose(转换(u8*,"Missing native runtime"));
+    usize at=0;
+    假如(at+65536<=size && (内存.读64(executable+at)!=0x3159444f42534f41 ||
+         内存.读64(executable+at+8)!=0xcccccccccccccccc)){at++;}
+    如果(at+65536>size) diagnose(转换(u8*,"Bad native runtime"));
+    body=executable+at;
+    emit_byte(0x53);emit_byte(0x56);ins3(0x48,0x83,0xec);emit_byte(40);
+    ins3(0x48,0x89,0xcb);ins3(0x48,0x89,0xd6);
+    u32 sp=LOCAL_SLOTS;
+    bool main_body=真;
+    循环(usize i=0;i<pc;i++){
+        code_pos[i]=out_pos;
+        u32 op=opcode[i],arg=u32(operand[i]);
+        如果(op==1){
+            emit_byte(0x48);emit_byte(0xb9);emit_word(arg);emit_word(u32(u64(operand[i])>>32));
+            slot_inst(0x89,0x8e,sp);sp++;
+        } 又如果(op==3 || op==4){
+            sp--;slot_inst(0x8b,0x8e,sp);
+            如果(op==3) slot_inst(0x89,0x8e,arg);
+            又如果(arg==AT_U64) helper(8);
+            否则 helper(0);
+        } 又如果(op==5){
+            u32 n=arg%65536;
+            如果(n>strings-out_pos) diagnose(转换(u8*,"String pool full"));
+            strings-=n;
+            内存.复制(body+strings,code+usize(operand[i]/65536),n);
+            ins3(0x48,0x8d,0x0d);emit_word(strings-out_pos-4);
+            edx(n);helper(1);
+        } 又如果(op==6){
+            emit_byte(0xb9);emit_word(arg);helper(2);
+        } 又如果(op==7){
+            slot_inst(0x8b,0x8e,sp-1);
+            ins3(0x48,0x8b,0x04);emit_byte(0xce); // mov rax,[rsi+rcx*8]
+            slot_inst(0x89,0x86,sp-1);
+        } 又如果(op==8){
+            sp-=2;slot_inst(0x8b,0x8e,sp);slot_inst(0x8b,0x86,sp+1);
+            ins3(0x48,0x89,0x04);emit_byte(0xce);
+        } 又如果(op==9 || op==12){
+            slot_inst(0x8b,0x8e,sp-1);edx(arg);
+            如果(op==9) helper(4);否则 helper(5);
+            slot_inst(0x89,0x86,sp-1);
+        } 又如果(op==10){
+            u32 argc=functions[arg].argc;sp-=argc;
+            ins3(0x48,0x89,0xf1);edx(sp);r8d(argc);helper(6);
+            ins3(0x48,0x89,0xc6);emit_byte(0xe8);
+            branch_pos[i]=out_pos;emit_word(0);
+            ins3(0x48,0x81,0xee);emit_word(FRAME_SLOTS*8);
+            slot_inst(0x89,0x86,sp);sp++;
+        } 又如果(op==11){
+            sp--;slot_inst(0x8b,0x86,sp);
+            ins3(0x48,0x83,0xc4);emit_byte(40);
+            如果(main_body){emit_byte(0x5e);emit_byte(0x5b);}
+            emit_byte(0xc3);
+        } 又如果(op==13) sp--;
+        又如果(op==14){ins3(0x48,0x89,0xf1);edx(arg);helper(9);}
+        又如果(op==15){
+            如果(arg==12 || arg==14){sp--;slot_inst(0x8b,0x96,sp);}
+            slot_inst(0x8b,0x8e,sp-1);helper(u8(arg));slot_inst(0x89,0x86,sp-1);
+        }
+        又如果(op==33){main_body=假;ins3(0x48,0x83,0xec);emit_byte(40);}
+        又如果(op==30 || op==31){
+            如果(op==30){
+                sp--;slot_inst(0x8b,0x86,sp);ins3(0x48,0x85,0xc0);
+                emit_byte(0x0f);emit_byte(0x84);
+            } 否则 emit_byte(0xe9);
+            branch_pos[i]=out_pos;emit_word(0);
+        } 否则 {
+            sp--;slot_inst(0x8b,0x8e,sp-1);slot_inst(0x8b,0x96,sp);
+            r8d(op);emit_byte(0x41);emit_byte(0xb9);emit_word(arg);helper(7);
+            slot_inst(0x89,0x86,sp-1);
+        }
+        如果(sp<LOCAL_SLOTS || sp>FRAME_SLOTS) diagnose(转换(u8*,"Invalid frame"));
+    }
+    循环(i=0;i<pc;i++){
+        如果(branch_pos[i]==0) 继续;
+        usize target=usize(operand[i]);
+        如果(opcode[i]==10) target=functions[target].entry;
+        如果(target>=pc) diagnose(转换(u8*,"Bad jump"));
+        内存.写32(body+branch_pos[i],code_pos[target]-branch_pos[i]-4);
+    }
+    u64 result=request(SYS_PUBLISH,usize(executable),size);
+    如果(result==ALREADY_EXISTS) diagnose(转换(u8*,"Output already exists"));
+    如果(result!=size) diagnose(转换(u8*,"Cannot save output"));
+    print_text(转换(u8*,"Built native x64 application\n"));
+};

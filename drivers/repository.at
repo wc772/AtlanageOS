@@ -1,0 +1,54 @@
+// QEMU fw_cfg 只读目录。宿主验签后挂载，选择器和端口由内核管理。
+C结构 RepoEntry { name:u8[64]; size:u32; key:u16; };
+RepoEntry repo_apps[64];
+u32 repo_count=0;
+bool update_channel=假;
+声明 fw_select(key:u16)->void {不安全 {硬件.写端口16(0x510,key);}};
+声明 fw_byte()->u8 {不安全 {返回 硬件.读端口8(0x511);}};
+声明 fw_number()->u32 {
+    u32 value=0;
+    循环(u32 i=0;i<4;i++){value=value*256+fw_byte();}
+    返回 value;
+};
+声明 repository_init()->void {
+    fw_select(0);
+    如果(fw_number()!=0x51454d55) 返回;
+    fw_select(25);
+    u32 count=fw_number();
+    如果(count>512) 返回;
+    循环(u32 i=0;i<count;i++){
+        u32 size=fw_number();
+        u16 key=u16(fw_number()>>16);
+        u8 name[64];
+        循环(u32 j=0;j<56;j++){name[j]=fw_byte();}
+        如果(name[55]!=0 || key<32 || key>=0x4000) 继续;
+        如果(equal_path(name,转换(u8*,"opt/aos/update")) && size==1) update_channel=真;
+        如果(repo_count>=64 || size<576 || size>MAX_FILE_BYTES ||
+           !child_of(name,转换(u8*,"opt/aos/app")) || !program_name(name+12)) 继续;
+        设 item:RepoEntry* = &repo_apps[repo_count++];
+        内存.复制(item->name,name+12,24);item->size=size;item->key=key;
+    }
+    如果(repo_count!=0) serial_value(转换(u8*,"REPO:COUNT="),repo_count);
+};
+声明 repository_call(addr:usize,op:usize)->u64 {
+    如果(documents.settings[7]!=0) 返回 ACCESS_DENIED;
+    如果(op==65){
+        如果(!update_channel || user_id!=1 || power_info==空 || power_info->media_kind<2) 返回 ACCESS_DENIED;
+        serial_print(转换(u8*,"UPDATE:REQUEST\r\n"));
+        返回 power_call(1);
+    }
+    如果(!user_buffer(addr,NAME_BYTES,op<64)) 返回 CALL_ERROR;
+    如果(op<64){
+        如果(op>=repo_count) 返回 0;
+        内存.复制(转换(p,addr),repo_apps[op].name,NAME_BYTES);返回 1;
+    }
+    如果(op!=64) 返回 CALL_ERROR;
+    循环(u32 i=0;i<repo_count;i++){
+        设 item:RepoEntry* = &repo_apps[i];
+        如果(!equal_path(转换(u8*,addr),item->name)) 继续;
+        fw_select(item->key);
+        循环(u32 j=0;j<item->size;j++){transfer[j]=fw_byte();}
+        返回 install_payload(item->size);
+    }
+    返回 NOT_FOUND;
+};

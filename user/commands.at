@@ -1,0 +1,296 @@
+FileOperation operands;
+FileStream stream;
+FileList listing;
+StorageInfo storage;
+SystemInfo processes;
+u8 cwd[64];
+
+声明 decimal_number(s:u8*,max:usize)->usize {
+    如果(s[0]==0) 返回 CALL_ERROR;
+    usize value=0;
+    假如(*s!=0){
+        如果(*s<48 || *s>57) 返回 CALL_ERROR;
+        value=value*10+(*s-48);
+        如果(value>max) 返回 CALL_ERROR;
+        s++;
+    }
+    返回 value;
+};
+声明 device_command(cmd:u8*,arg:u8*)->bool {
+    如果(matches(cmd,转换(u8*,"whoami"))){
+        say(转换(u8*,"UID "));print_int(i64(request(SYS_ACCOUNT,0,0)));say(转换(u8*,"\n"));
+    } 又如果(matches(cmd,转换(u8*,"lock"))){
+        如果(request(SYS_ACCOUNT,1,0)!=0) say(转换(u8*,"No login configured\n"));
+    } 又如果(matches(cmd,转换(u8*,"logout"))){
+        如果(!matches(arg,转换(u8*,"yes"))) say(转换(u8*,"Use logout yes to close all apps and sign out\n"));
+        又如果(request(SYS_ACCOUNT,2,0)!=0) say(转换(u8*,"No login configured\n"));
+    } 又如果(matches(cmd,转换(u8*,"volume"))){
+        如果(*arg!=0){
+            usize n=decimal_number(arg,100);
+            如果(n>100){say(转换(u8*,"Usage: volume 0..100\n"));返回 真;}
+            result_text(request(SYS_AUDIO,n,1));
+        } 否则 {
+            u64 state=request(SYS_AUDIO,0,0);
+            如果(state==CALL_ERROR) say(转换(u8*,"Audio unavailable\n"));
+            否则 {
+                print_int(i64(state&255));say(转换(u8*,"%"));
+                如果(state>=256) say(转换(u8*," muted"));
+                say(转换(u8*,"\n"));
+            }
+        }
+    } 又如果(matches(cmd,转换(u8*,"mute"))) result_text(request(SYS_AUDIO,1,2));
+    又如果(matches(cmd,转换(u8*,"unmute"))) result_text(request(SYS_AUDIO,0,2));
+    又如果(matches(cmd,转换(u8*,"record"))){
+        如果(!path_arg(operands.src,arg)){result_text(BAD_NAME);返回 真;}
+        u64 r=request(SYS_AUDIO,0,4);
+        如果(r==0){
+            request(SYS_SLEEP,80,0);
+            r=request(SYS_AUDIO,usize(operands.src),5);
+        }
+        result_text(r);
+    } 又如果(matches(cmd,转换(u8*,"mix"))){
+        设 other:u8* = split_arg(arg);
+        如果(!path_arg(operands.src,arg) || !path_arg(operands.dst,other)) result_text(BAD_NAME);
+        否则 result_text(request(SYS_AUDIO,usize(&operands),6));
+    } 又如果(matches(cmd,转换(u8*,"play"))){
+        如果(*arg==0) result_text(request(SYS_AUDIO,0,3));
+        又如果(path_arg(operands.src,arg)) result_text(request(SYS_AUDIO,usize(operands.src),3));
+        否则 result_text(BAD_NAME);
+    } 又如果(matches(cmd,转换(u8*,"shutdown"))) result_text(request(SYS_POWER,1,0));
+    又如果(matches(cmd,转换(u8*,"reboot"))) result_text(request(SYS_POWER,2,0));
+    又如果(matches(cmd,转换(u8*,"sleep"))) result_text(request(SYS_POWER,3,0));
+    否则 返回 假;
+    返回 真;
+};
+
+声明 word_length(s:u8*)->usize {
+    usize n=0;
+    假如(s[n]!=0){n++;}
+    返回 n;
+};
+声明 path_arg(dst:u8*,arg:u8*)->bool {
+    usize n=0;
+    如果(*arg==47) arg++;
+    又如果(cwd[0]!=0){
+        n=word_length(cwd);
+        如果(n>=NAME_BYTES-2) 返回 假;
+        内存.复制(dst,cwd,n);
+        dst[n++]=47;
+    }
+    usize len=word_length(arg);
+    如果(len==0 || n+len>=NAME_BYTES) 返回 假;
+    内存.复制(dst+n,arg,len+1);
+    返回 真;
+};
+声明 split_arg(arg:u8*)->u8* {
+    假如(*arg!=0 && *arg!=32){arg++;}
+    如果(*arg!=0){*arg=0;arg=skip_blanks(arg+1);}
+    返回 arg;
+};
+声明 result_text(result:u64)->void {
+    如果(result==0) say(转换(u8*,"OK\n"));
+    又如果(result==NOT_FOUND) say(转换(u8*,"File not found\n"));
+    又如果(result==DISK_FULL) say(转换(u8*,"Directory full\n"));
+    又如果(result==BAD_NAME) say(转换(u8*,"Invalid name\n"));
+    又如果(result==IN_TRASH) say(转换(u8*,"Restore this file from Trash first\n"));
+    又如果(result==ALREADY_EXISTS) say(转换(u8*,"Already exists\n"));
+    又如果(result==ACCESS_DENIED) say(转换(u8*,"Access denied\n"));
+    又如果(result==LIMIT_EXCEEDED) say(转换(u8*,"Limit exceeded\n"));
+    又如果(result==NOT_EMPTY) say(转换(u8*,"Directory not empty\n"));
+    又如果(result==BAD_DATA) say(转换(u8*,"File checksum mismatch\n"));
+    否则 say(转换(u8*,"Operation failed\n"));
+};
+声明 print_listing(trash:bool)->void {
+    如果(request(SYS_DIRECTORY,usize(&listing),0)!=0){result_text(CALL_ERROR);返回;}
+    usize prefix=word_length(cwd);
+    bool empty=真;
+    循环(usize i=0;i<FS_SLOTS;i++){
+        设 f:FileInfo* = &listing.items[i];
+        如果(f->name[0]==0 || (f->deleted!=0)!=trash) 继续;
+        设 name:u8* = f->name;
+        如果(!trash){
+            如果(prefix>0){
+                usize j=0;
+                假如(j<prefix && name[j]==cwd[j]){j++;}
+                如果(j!=prefix || name[j]!=47) 继续;
+                name+=prefix+1;
+            }
+            usize k=0;
+            假如(name[k]!=0 && name[k]!=47){k++;}
+            如果(name[k]==47) 继续;
+        }
+        say(name);
+        如果((f->flags&IS_DIR)!=0) say(转换(u8*,"/"));
+        say(转换(u8*,"\n"));
+        empty=假;
+    }
+    如果(empty) say(转换(u8*,"No files\n"));
+};
+
+声明 acl_command(arg:u8*)->void {
+    设 uid:u8* = split_arg(arg);
+    如果(!path_arg(operands.src,arg)){result_text(BAD_NAME);返回;}
+    如果(*uid==0){
+        如果(request(SYS_DIRECTORY,usize(&listing),0)!=0){result_text(CALL_ERROR);返回;}
+        循环(usize i=0;i<FS_SLOTS;i++){
+            设 f:FileInfo* = &listing.items[i];
+            如果(!matches(f->name,operands.src)) 继续;
+            say(转换(u8*,"Owner "));print_int(f->owner);
+            如果((f->flags&PRIVATE_FILE)!=0) say(转换(u8*," private"));
+            否则 say(转换(u8*," public"));
+            如果((f->flags&READ_ONLY)!=0) say(转换(u8*," readonly"));
+            循环(u32 k=0;k<4;k++){
+                u32 mode=(f->flags>>(8+2*k))&3;
+                如果(mode==0) 继续;
+                say(转换(u8*," "));print_int(k+1);
+                如果(mode==1) say(转换(u8*,":none"));
+                如果(mode==2) say(转换(u8*,":r"));
+                如果(mode==3) say(转换(u8*,":rw"));
+            }
+            say(转换(u8*,"\n"));返回;
+        }
+        result_text(NOT_FOUND);返回;
+    }
+    设 mode_text:u8* = split_arg(uid);
+    operands.dst[0]=u8(decimal_number(uid,4));
+    如果(matches(mode_text,转换(u8*,"none"))) operands.dst[1]=1;
+    又如果(matches(mode_text,转换(u8*,"r"))) operands.dst[1]=2;
+    又如果(matches(mode_text,转换(u8*,"rw"))) operands.dst[1]=3;
+    又如果(!matches(mode_text,转换(u8*,"default"))){result_text(BAD_NAME);返回;}
+    result_text(request(SYS_FILE_OP,usize(&operands),OP_ACL));
+};
+声明 shell_files(cmd:u8*,arg:u8*)->bool {
+    内存.清零(&operands,布局.大小(FileOperation));
+    如果(matches(cmd,转换(u8*,"acl"))){acl_command(arg);返回 真;}
+    如果(matches(cmd,转换(u8*,"ls"))){print_listing(假);返回 真;}
+    如果(matches(cmd,转换(u8*,"trash"))){print_listing(真);返回 真;}
+    如果(matches(cmd,转换(u8*,"pwd"))){say(转换(u8*,"/"));say(cwd);say(转换(u8*,"\n"));返回 真;}
+    如果(matches(cmd,转换(u8*,"df"))){
+        如果(request(SYS_STORAGE,usize(&storage),0)!=0){result_text(CALL_ERROR);返回 真;}
+        print_int(storage.used);say(转换(u8*," / "));print_int(storage.slots);
+        say(转换(u8*," slots, "));print_int(i64(storage.bytes));say(转换(u8*," bytes\n"));
+        返回 真;
+    }
+    如果(matches(cmd,转换(u8*,"cd"))){
+        如果(matches(arg,转换(u8*,"/")) || *arg==0){cwd[0]=0;返回 真;}
+        如果(matches(arg,转换(u8*,".."))){
+            usize n=word_length(cwd);
+            假如(n>0 && cwd[n-1]!=47){n--;}
+            如果(n>0) n--;
+            cwd[n]=0;
+            返回 真;
+        }
+        如果(path_arg(operands.src,arg) && request(SYS_DIRECTORY,usize(&listing),0)==0){
+            循环(usize j=0;j<FS_SLOTS;j++){
+                设 f:FileInfo* = &listing.items[j];
+                如果((f->flags&(IS_DIR|IN_BIN))==IS_DIR && matches(f->name,operands.src)){
+                    内存.复制(cwd,f->name,NAME_BYTES);
+                    返回 真;
+                }
+            }
+        }
+        say(转换(u8*,"No such directory\n"));返回 真;
+    }
+    usize op=0;
+    如果(matches(cmd,转换(u8*,"example"))) op=OP_EXAMPLE;
+    如果(matches(cmd,转换(u8*,"install"))) op=OP_INSTALL;
+    如果(matches(cmd,转换(u8*,"uninstall"))) op=OP_UNINSTALL;
+    如果(matches(cmd,转换(u8*,"mkdir"))) op=OP_MKDIR;
+    如果(matches(cmd,转换(u8*,"mv")) || matches(cmd,转换(u8*,"rename"))) op=OP_MOVE;
+    如果(matches(cmd,转换(u8*,"cp"))) op=OP_COPY;
+    如果(matches(cmd,转换(u8*,"purge"))) op=OP_ERASE;
+    如果(matches(cmd,转换(u8*,"pack"))) op=OP_PACK;
+    如果(matches(cmd,转换(u8*,"unpack"))) op=OP_UNPACK;
+    如果(matches(cmd,转换(u8*,"readonly"))) op=OP_READONLY;
+    如果(matches(cmd,转换(u8*,"writable"))) op=OP_WRITABLE;
+    如果(matches(cmd,转换(u8*,"private"))) op=OP_PRIVATE;
+    如果(matches(cmd,转换(u8*,"public"))) op=OP_PUBLIC;
+    如果(matches(cmd,转换(u8*,"empty"))){
+        如果(matches(arg,转换(u8*,"yes"))) result_text(request(SYS_FILE_OP,usize(&operands),OP_EMPTY));
+        否则 say(转换(u8*,"Use empty yes to permanently remove trashed files\n"));
+        返回 真;
+    }
+    bool rm=matches(cmd,转换(u8*,"rm")),restore=matches(cmd,转换(u8*,"restore"));
+    bool append=matches(cmd,转换(u8*,"append"));
+    如果(op==0 && !rm && !restore && !append) 返回 假;
+    设 second:u8* = split_arg(arg);
+    如果(!path_arg(operands.src,arg)){result_text(BAD_NAME);返回 真;}
+    如果(rm || restore){
+        usize remove=0;
+        如果(rm) remove=1;
+        result_text(request(SYS_RECYCLE,usize(operands.src),remove));
+    } 又如果(append){
+        内存.复制(stream.name,operands.src,NAME_BYTES);
+        stream.addr=usize(second);stream.length=u32(word_length(second));stream.offset=0;
+        u64 r=request(SYS_STREAM,usize(&stream),2);
+        如果(r<=MAX_FILE_BYTES) r=0;
+        result_text(r);
+    } 否则 {
+        如果(op==OP_COPY || op==OP_MOVE || op==OP_PACK || op==OP_UNPACK){
+            如果(!path_arg(operands.dst,second)){result_text(BAD_NAME);返回 真;}
+        }
+        result_text(request(SYS_FILE_OP,usize(&operands),op));
+    }
+    返回 真;
+};
+
+声明 shell_apps(cmd:u8*,arg:u8*)->bool {
+    如果(matches(cmd,转换(u8*,"store"))){
+        如果(*arg==0){
+            循环(usize j=0;j<64;j++){
+                u64 n=request(SYS_REPO,usize(operands.src),j);
+                如果(n==0){如果(j==0) say(转换(u8*,"No apps in channel\n"));跳出;}
+                如果(n!=1){result_text(n);跳出;}
+                say(operands.src);say(转换(u8*,"\n"));
+            }
+        } 又如果(word_length(arg)<NAME_BYTES){
+            内存.复制(operands.src,arg,word_length(arg)+1);
+            result_text(request(SYS_REPO,usize(operands.src),64));
+        } 否则 result_text(BAD_NAME);
+        返回 真;
+    }
+    如果(matches(cmd,转换(u8*,"update"))){
+        如果(!matches(arg,转换(u8*,"yes"))) say(转换(u8*,"Use update yes to shut down and apply a signed update\n"));
+        否则 result_text(request(SYS_REPO,0,65));
+        返回 真;
+    }
+    如果(matches(cmd,转换(u8*,"kill"))){
+        result_text(request(SYS_STOP,decimal_number(arg,TASK_COUNT),0));
+        返回 真;
+    }
+    如果(matches(cmd,转换(u8*,"ps"))){
+        如果(request(SYS_SYSTEM,usize(&processes),0)!=0){result_text(CALL_ERROR);返回 真;}
+        循环(usize i=0;i<TASK_COUNT;i++){
+            设 t:TaskInfo* = &processes.items[i];
+            如果(t->pid==0 || t->state==EXITED || t->state==FAULTED) 继续;
+            print_int(t->pid);say(转换(u8*," "));say(t->name);say(转换(u8*,"\n"));
+        }
+        返回 真;
+    }
+    bool run=matches(cmd,转换(u8*,"run")),bg=matches(cmd,转换(u8*,"start"));
+    bool build=matches(cmd,转换(u8*,"compile"));
+    如果(!run && !bg && !build) 返回 假;
+    设 extra:u8* = split_arg(arg);
+    usize n=word_length(arg);
+    如果(n>3 && matches(arg+n-3,转换(u8*,".at"))){
+        内存.复制(operands.src,转换(u8*,"atvm.user"),10);
+        如果(build && *extra!=0){
+            usize m=word_length(extra);
+            如果(m<=5 || !matches(extra+m-5,转换(u8*,".user")) || !path_arg(operands.src,extra)){
+                result_text(BAD_NAME);返回 真;
+            }
+        }
+        如果(!path_arg(operands.dst,arg)){result_text(BAD_NAME);返回 真;}
+    } 否则 {
+        如果(build || !path_arg(operands.src,arg) || word_length(extra)>=64){result_text(BAD_NAME);返回 真;}
+        内存.复制(operands.dst,extra,word_length(extra)+1);
+    }
+    usize mode=0;
+    如果(bg) mode=1;
+    如果(build) mode=2;
+    u64 status=request(SYS_START,usize(&operands),mode);
+    如果(status>=BAD_DATA) result_text(status);
+    又如果(bg){say(转换(u8*,"Started PID "));print_int(i64(status));say(转换(u8*,"\n"));}
+    又如果(status!=0){say(转换(u8*,"Exit "));print_int(i64(status));say(转换(u8*,"\n"));}
+    返回 真;
+};

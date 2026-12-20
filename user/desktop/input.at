@@ -1,0 +1,347 @@
+bool resizing=假;
+A3矩形 saved_rect[87];
+u64 snapped[87];
+u64 preview_mode=0,preview_tick=0;
+bool title_moved=假;
+i32 selection_start=-1;
+u32 selection_window=DESKTOP;
+bool preview_animating=假;
+u64 title_tap=0;
+u32 title_target=DESKTOP;
+i32 tap_x=0,tap_y=0;
+
+// 角落按左下、右下、左上、右上排列。坐标原点在左下。
+声明 edge_mode()->u64 {
+    如果(canvas_w>=860 && canvas_h-BAR>=552 && (pointer_x<24 || pointer_x>=canvas_w-24)){
+        u64 corner=200;
+        如果(pointer_x>=canvas_w-24) corner++;
+        如果(pointer_y>=canvas_h-24) 返回 corner+2;
+        如果(pointer_y<=BAR+22) 返回 corner;
+    }
+    如果(pointer_y>=canvas_h-6) 返回 KEY_MAXIMIZE;
+    如果(canvas_w>=860 && pointer_x<6) 返回 KEY_SNAP_LEFT;
+    如果(canvas_w>=860 && pointer_x>=canvas_w-6) 返回 KEY_SNAP_RIGHT;
+    返回 0;
+};
+
+声明 snap_rect(w:A3矩形*,mode:u64)->void {
+    A3_矩形(w,0,BAR,canvas_w,canvas_h-BAR);
+    如果(mode==KEY_MAXIMIZE) 返回;
+    w->w=canvas_w/2;
+    如果(mode==KEY_SNAP_RIGHT || mode==201 || mode==203){w->x=w->w;w->w=canvas_w-w->x;}
+    如果(mode>=200){
+        w->h=(canvas_h-BAR)/2;
+        如果(mode>=202){w->y+=w->h;w->h=canvas_h-w->y;}
+    }
+};
+
+声明 preview(now:u64)->void {
+    如果(!dragging || preview_mode==0) 返回;
+    A3矩形 r;
+    snap_rect(&r,preview_mode);
+    i32 t=0;
+    如果(motion_enabled() && now<preview_tick+14) t=14-i32(now-preview_tick);
+    i32 pad=6+t*t/10;
+    i32 x=r.x+pad,y=r.y+pad,w=r.w-2*pad,h=r.h-2*pad;
+    A3_填充(x,y,w,3,89);A3_填充(x,y+h-3,w,3,89);
+    A3_填充(x,y,3,h,89);A3_填充(x+w-3,y,3,h,89);
+    A3矩形 badge=[x+w/2-42,y+h/2-31,84,62];
+    A3_边框(&badge,12,2);
+    A3_填充(badge.x+12,badge.y+11,60,40,88);
+    A3_填充(badge.x+13+r.x*60/canvas_w,badge.y+12+(r.y-BAR)*40/(canvas_h-BAR),
+            r.w*60/canvas_w-2,r.h*40/(canvas_h-BAR)-2,89);
+};
+
+声明 fit_window(id:u32,mode:u64)->void {
+    如果(id==DESKTOP || id>=WINDOW_END) 返回;
+    设 w:A3矩形* = &windows[id];
+    如果(snapped[id]==0 && !dragging) 内存.复制(&saved_rect[id],w,布局.大小(A3矩形));
+    如果(mode==snapped[id]){
+        内存.复制(w,&saved_rect[id],布局.大小(A3矩形));
+        snapped[id]=0;
+    } 否则 {
+        如果(canvas_w<860) mode=KEY_MAXIMIZE;
+        snap_rect(w,mode);
+        snapped[id]=mode;
+    }
+    dragging=假;resizing=假;pressed=-1;
+    layout();redraw();
+};
+
+声明 menu_key(key:u64)->void {
+    如果(key>=65 && key<=90) key+=32;
+    如果(key==8 || key==45 || key==46 || key==47 || key==95 ||
+       (key>=97 && key<=122) || (launcher_len>0 && key>=48 && key<=57)){
+        如果(key==8){如果(launcher_len>0) launcher_len--;}
+        又如果(launcher_len<20){launcher_query[launcher_len]=u8(key);launcher_len++;}
+        launcher_query[launcher_len]=0;
+        over_pin=假;index_apps();redraw();返回;
+    }
+    如果(key==56){open_tools();返回;}
+    如果(key>=49 && key<49+APP_COUNT){launch(u32(key-49));返回;}
+    如果(app_count==0) 返回;
+    u32 id=app_order[selection];
+    如果(key==10){launch_result(id);返回;}
+    如果(key==32 && id<WINDOW_END){change_pin(id);返回;}
+    如果(key==KEY_DELETE && id<WINDOW_END){place_tile(id,NO_TILE);返回;}
+    over_pin=假;
+    如果(key==KEY_LEFT || key==KEY_UP) selection=(selection+app_count-1)%app_count;
+    如果(key==KEY_RIGHT || key==KEY_DOWN || key==9) selection=(selection+1)%app_count;
+    redraw();
+};
+
+声明 watch_key(key:u64,now:u64)->void {
+    如果(key==KEY_LEFT || key==KEY_RIGHT){
+        如果(focused==PLAY) focus_control(RESET);
+        否则 focus_control(PLAY);
+    } 又如果(key==10) activate(focused,now);
+    又如果(key==32){
+        focus_control(PLAY);
+        activate(PLAY,now);
+    }
+};
+
+声明 handle_key(key:u64,now:u64)->void {
+    cancel_pick();
+    如果(shell_key_event(key)) 返回;
+    如果(key==KEY_INPUT){toggle_ime();返回;}
+    如果(key==KEY_APPS || key==9 || key==KEY_MINIMIZE || key==KEY_CLOSE) clear_ime();
+    如果(tray || save_failed){tray=假;save_failed=假;redraw();}
+    如果(key==KEY_APPS){toggle_menu();返回;}
+    如果(menu){menu_key(key);返回;}
+    如果(key==KEY_UNDO || key==KEY_REDO){
+        如果(active==NOTES) restore_edit(&note_versions,&note,key==KEY_REDO);
+        如果(active==FILES && file_mode==EDIT_MODE) restore_edit(&file_versions,&buffer,key==KEY_REDO);
+        如果(active==FILES && file_mode==MEDIA_MODE && indexed_image) pen_history(key==KEY_REDO);
+        返回;
+    }
+    如果(key>=KEY_MAXIMIZE && key<=KEY_SNAP_RIGHT){fit_window(active,key);返回;}
+    如果(key>=KEY_SELECT_ALL && key<=KEY_SELECT_RIGHT){
+        如果(active==FILES && file_mode==LIST_MODE && !finding){file_clip(key);返回;}
+        设 edit:A3输入框* = ime_editor();
+        如果(edit!=空){
+            clear_ime();
+            如果(A3_输入框按键(edit,key) && (key==KEY_COPY || key==KEY_CUT)) remember_clip();
+            invalidate(active);
+        }
+        返回;
+    }
+    如果(active==SHELL && key==9){terminal_key(key);返回;}
+    如果((key==KEY_UP || key==KEY_DOWN) && spelled==0 && (active==NOTES || (active==FILES && file_mode==EDIT_MODE))){
+        设 edit:A3输入框* = ime_editor();
+        设 area:A3矩形* = &controls[EDIT].box;
+        如果(active==FILES) area=&editor.box;
+        i32 delta=26;如果(key==KEY_DOWN) delta=-26;
+        如果(edit!=空){
+            i32 cy=edit->caret_y+10+delta;
+            如果(cy>=area->y+area->h && edit->first>0){edit->first--;cy-=26;}
+            A3_输入框点位置(edit,area,edit->caret_x,lower(cy,area->y+area->h-1));invalidate(active);
+        }
+        返回;
+    }
+    如果(key==9 || key==KEY_MINIMIZE || key==KEY_CLOSE){
+        dragging=假;resizing=假;pressed=-1;
+        如果(key==9){
+            如果(depth>1) launch(layers[0]);
+            又如果(depth==0) toggle_menu();
+        } 否则 hide_window(active,key==KEY_CLOSE);
+    } 又如果(ime_key(key)) 返回;
+    又如果(active==DESKTOP){
+        如果(key>=49 && key<=56) menu_key(key);
+        又如果(key==10 || key==KEY_UP || key==KEY_DOWN) toggle_menu();
+    } 又如果(active==NOTES){
+        如果(A3_输入框按键(&note,key)){
+            设 r:A3矩形* = &controls[EDIT].box;
+            A3_刷新区域(r->x-4,r->y-24,r->w+8,r->h+24);
+        }
+    } 又如果(active==WATCH) watch_key(key,now);
+    又如果(active==SHELL) terminal_key(key);
+    又如果(active==FILES || active==TRASH) file_key(active,key);
+    又如果(active>=OPTIONS && active<=WEB) tool_key(key);
+    又如果(active==PC && key==10 && !managing) launch(FILES);
+};
+
+声明 pointer_down(now:u64)->void {
+    如果(overlay==SAVE_PANEL){save_dialog(真);返回;}
+    如果(overlay!=0 && pointer_y>=BAR){shell_panels(真);返回;}
+    如果(toast(真)) 返回;
+    如果(overlay!=0 && pointer_x<canvas_w-80 && (pointer_x<100 || pointer_x>=188)) show_panel(0);
+    如果(ime_pointer()) 返回;
+    如果(save_failed){save_failed=假;redraw();返回;}
+    如果(pointer_y<BAR){dock(真,now);返回;}
+    如果(tray){status_panel(真);返回;}
+    如果(menu){menu_pointer(真,now);返回;}
+    u32 id=DESKTOP;
+    循环(i32 i=i32(depth)-1;i>=0;i--){
+        如果(A3_命中(&windows[layers[i]],pointer_x,pointer_y)){id=layers[i];跳出;}
+    }
+    如果(id==DESKTOP){shortcuts(真,now);返回;}
+    设 w:A3矩形* = &windows[id];
+    如果(pointer_x>=w->x+w->w-16 && pointer_y<w->y+16){
+        如果(id!=active) launch(id);
+        resizing=真;snapped[id]=0;
+        grab_x=w->x+w->w-pointer_x;grab_y=pointer_y-w->y;
+        返回;
+    }
+    如果(pointer_y>=w->y+w->h-52){
+        i32 dx=w->x+w->w-pointer_x;
+        如果(dx<=48){hide_window(id,真);返回;}
+        如果(dx>94 && dx<=138){hide_window(id,假);返回;}
+        如果(id!=active) launch(id);
+        如果(dx<=138){fit_window(id,KEY_MAXIMIZE);返回;}
+        如果(title_target==id && now-title_tap<=40 && pointer_x>=tap_x-5 && pointer_x<=tap_x+5 &&
+           pointer_y>=tap_y-5 && pointer_y<=tap_y+5){
+            title_target=DESKTOP;fit_window(id,KEY_MAXIMIZE);返回;
+        }
+        start_x=pointer_x;start_y=pointer_y;
+        如果(snapped[id]==0) 内存.复制(&saved_rect[id],w,布局.大小(A3矩形));
+        title_moved=假;preview_mode=0;
+        dragging=真;
+        grab_x=pointer_x-w->x;
+        grab_y=pointer_y-w->y;
+        返回;
+    }
+    如果(id!=active) launch(id);
+    如果(id>=CATALOG_END){client_panel(id,真);返回;}
+    如果(id==PC){pc_actions(真);返回;}
+    如果(id>=OPTIONS && id<=WEB){tool_panel(id,w,真);返回;}
+    如果(id==TASKS){task_click();返回;}
+    如果(id==FILES || id==TRASH){
+        file_click(id,pointer_x,pointer_y);
+        如果(id==FILES && file_mode==EDIT_MODE && A3_命中(&editor.box,pointer_x,pointer_y)){
+            selection_window=id;selection_start=buffer.caret;
+        }
+        返回;
+    }
+    pressed=A3_命中控件(controls,3,id,pointer_x,pointer_y);
+    如果(pressed<0) 返回;
+    focus_control(u32(pressed));
+    如果(pressed==EDIT){
+        A3_输入框点位置(&note,&controls[EDIT].box,pointer_x,pointer_y);
+        selection_window=id;selection_start=note.caret;
+    }
+};
+
+声明 moved_away()->bool {
+    返回 pointer_x<start_x-6 || pointer_x>start_x+6 ||
+         pointer_y<start_y-6 || pointer_y>start_y+6;
+};
+
+声明 check_hold(now:u64)->void {
+    如果(picked==DESKTOP || carrying || now<hold_until) 返回;
+    carrying=真;
+    menu=假;
+    tray=假;
+    redraw();
+};
+
+声明 release_pick()->void {
+    如果(carrying){
+        u8 target=drop_target();
+        如果(moved_away() && (target!=NO_TILE || remove_target())) place_tile(picked,target);
+    } 又如果(!moved_away()){
+        如果(origin==FROM_DOCK && panel_for(picked)==active && !menu && !tray)
+            hide_window(active,假);
+        否则 launch(picked);
+    }
+    cancel_pick();
+};
+
+声明 invalidate_pick()->void {
+    如果(!carrying) 返回;
+    u8 target=drop_target();
+    如果(target!=NO_TILE){
+        A3矩形 box;
+        tile_rect(target,&box);
+        A3_刷新区域(box.x,box.y,box.w,box.h);
+    } 否则 {
+        A3_刷新区域(pointer_x-32,pointer_y-32,78,74);
+        如果(remove_target()) A3_刷新区域(canvas_w/2-90,8,180,58);
+    }
+};
+
+声明 hover_damage()->void {
+    如果(pointer_y<BAR) A3_刷新区域(pointer_x-58,0,116,BAR);
+    如果(active==DESKTOP) 返回;
+    设 w:A3矩形* = &windows[active];
+    i32 right=w->x+w->w,top=w->y+w->h;
+    如果(pointer_x>=right-138 && pointer_x<right && pointer_y>=top-52 && pointer_y<top)
+        A3_刷新区域(right-138,top-52,138,52);
+};
+
+声明 handle_pointer(event:u64,now:u64)->void {
+    hover_damage();
+    如果(pointer_visible) A3_刷新区域(pointer_x-2,pointer_y-40,32,46);
+    invalidate_pick();
+    pointer_visible=真;
+    pointer_x=limit(pointer_x+i16(event>>16),0,canvas_w-1);
+    pointer_y=limit(pointer_y-i16(event>>32),0,canvas_h-1);
+    hover_damage();
+    bool down=(event&EV_LEFT_DOWN)!=0;
+    bool right=(event&EV_RIGHT_DOWN)!=0;
+    如果(overlay==SNIP_PANEL){
+        如果(right){show_panel(0);selecting_area=假;}
+        否则 snip_pointer(down);
+        right_held=right;held=down;返回;
+    }
+    如果(right && !right_held && !held && !down && overlay!=SAVE_PANEL) right_click();
+    right_held=right;
+    如果(overlay==TASK_VIEW_PANEL || overlay==CONTEXT_PANEL || overlay==LAYOUT_PANEL) redraw();
+    如果(menu && !down && !held) menu_pointer(假,now);
+    如果(down && !held) pointer_down(now);
+    如果(!down || active!=FILES) drawing=假;
+    又如果(held && drawing) pen_pointer(假);
+    如果(down && held && selection_start>=0 && selection_window==active){
+        设 edit:A3输入框* = ime_editor();
+        设 area:A3矩形* = &controls[EDIT].box;
+        如果(active==FILES) area=&editor.box;
+        如果(edit!=空){
+            A3_输入框点位置(edit,area,pointer_x,limit(pointer_y,area->y,area->y+area->h-1));
+            edit->anchor=selection_start+1;invalidate(active);
+        }
+    }
+    如果(!down || selection_window!=active) selection_start=-1;
+    如果(picked!=DESKTOP && !carrying && moved_away()) cancel_pick();
+    如果(resizing && active!=DESKTOP){
+        设 w:A3矩形* = &windows[active];
+        i32 top=w->y+w->h;
+        invalidate(active);
+        w->w=lower(canvas_w-w->x,upper(420,pointer_x+grab_x-w->x));
+        w->h=lower(top-BAR,upper(276,top-pointer_y+grab_y));
+        w->y=top-w->h;
+        layout();invalidate(active);
+    } 又如果(dragging && active!=DESKTOP && (title_moved || moved_away())){
+        设 w:A3矩形* = &windows[active];
+        invalidate(active);
+        如果(!title_moved && snapped[active]!=0){
+            grab_x=grab_x*saved_rect[active].w/w->w;
+            grab_y=saved_rect[active].h-(w->h-grab_y);
+            内存.复制(w,&saved_rect[active],布局.大小(A3矩形));
+            snapped[active]=0;
+        }
+        title_moved=真;
+        u64 target=edge_mode();
+        如果(target!=preview_mode){
+            preview_mode=target;preview_tick=now;preview_animating=target!=0 && motion_enabled();redraw();
+        }
+        w->x=limit(pointer_x-grab_x,0,canvas_w-w->w);
+        w->y=limit(pointer_y-grab_y,BAR,canvas_h-w->h);
+        layout();
+        invalidate(active);
+    }
+    如果(!down && held){
+        如果(picked!=DESKTOP) release_pick();
+        如果(pressed>0 && A3_命中(&controls[pressed].box,pointer_x,pointer_y))
+            activate(u32(pressed),now);
+        如果(pressed>=0) invalidate(active);
+        title_target=DESKTOP;
+        如果(dragging && !title_moved){
+            title_target=active;title_tap=now;tap_x=pointer_x;tap_y=pointer_y;
+        }
+        如果(dragging && preview_mode!=0) fit_window(active,preview_mode);
+        dragging=假;resizing=假;pressed=-1;
+    }
+    held=down;
+    invalidate_pick();
+    A3_刷新区域(pointer_x-2,pointer_y-40,32,46);
+};

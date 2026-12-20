@@ -1,0 +1,118 @@
+导入.文件("../runtime/aui3.at");
+导入.文件("desktop/catalog.at");
+导入.文件("desktop/preferences.at");
+导入.文件("desktop/settings.at");
+导入.文件("desktop/browser.at");
+导入.文件("desktop/media.at");
+导入.文件("desktop/widgets.at");
+导入.文件("desktop/storage.at");
+导入.文件("desktop/history.at");
+导入.文件("desktop/clipboard.at");
+导入.文件("desktop/ime.at");
+导入.文件("desktop/panels.at");
+导入.文件("desktop/clients.at");
+导入.文件("desktop/workspaces.at");
+导入.文件("desktop/motion.at");
+导入.文件("desktop/capture.at");
+导入.文件("desktop/markup.at");
+导入.文件("desktop/dock.at");
+导入.文件("desktop/center.at");
+导入.文件("desktop/shell.at");
+导入.文件("desktop/chrome.at");
+导入.文件("desktop/input.at");
+
+入口 不返回 声明 windows_main()->void {
+    如果(request(SYS_SELF,0,0)!=WINDOW_PID) terminate(8);
+    u64 screen=request(SYS_DISPLAY,0,0);
+    canvas_w=i32(screen>>32);
+    canvas_h=i32(screen&0xffffffff);
+    如果(screen!=0){
+        如果(canvas_w<320 || canvas_w>CANVAS_W || canvas_h<240 || canvas_h>CANVAS_H) terminate(9);
+        read_settings();
+        load_wall();
+        arrange();
+        edit_snapshot(&note_versions,&note);
+        // 越界矩形和跨保护页的画布均须在提交前被拒绝。
+        FrameUpdate invalid=[usize(canvas),u32(canvas_w),0,1,1];
+        如果(request(SYS_FRAME_WAIT,usize(&invalid),0)!=CALL_ERROR) terminate(10);
+        invalid.x=0;
+        invalid.pixels=0x80003f6fff;
+        如果(request(SYS_FRAME_WAIT,usize(&invalid),0)!=CALL_ERROR) terminate(10);
+    }
+    u64 delay=0,previous=0,second=0;
+    假如(真){
+        u64 event=A3_提交等待(delay);
+        u64 now=request(SYS_TICKS,0,0);
+        如果(file_mode==MEDIA_MODE && visible(FILES) && frame_count>1 && movie_running){
+            如果(now>=next_frame){
+                frame_index=(frame_index+1)%frame_count;
+                next_frame=now+10;invalidate(FILES);
+            }
+        }
+        check_hold(now);
+        center_tick(now);
+        如果(event==EV_SHOW){
+            shell_reset();right_held=假;motion_kind=0;
+            cancel_pick();
+            clear_ime();
+            menu=假;tray=假;
+            held=假;dragging=假;resizing=假;pressed=-1;pointer_visible=假;
+            read_directory();
+            如果(visible(SHELL)) refresh_app(SHELL);
+            redraw();
+        } 又如果((event&EV_POINTER)!=0){
+            handle_pointer(event,now);
+            如果(held) track_edit();
+        } 又如果(event!=EV_TICK){
+            handle_key(event,now);
+            track_edit();
+        }
+        delay=100-now%100;
+        sync_panels();
+        如果(delay>10) delay=10;
+        browser_tick();
+        如果(loading && delay>10) delay=10;
+        如果(file_mode==MEDIA_MODE && visible(FILES) && frame_count>1 && movie_running && delay>10) delay=10;
+        如果(now/100!=second || event==EV_SHOW) update_time();
+        如果(now/100!=second && overlay==NEWS_PANEL && timer_end!=0) redraw();
+        如果(visible(SHELL) && now/100!=second){refresh_app(SHELL);invalidate(SHELL);}
+        如果(now/100!=second){
+            StorageInfo current_disk;
+            如果(request(SYS_STORAGE,usize(&current_disk),0)==0 && current_disk.generation!=disk.generation)
+                read_directory();
+        }
+        如果(visible(PC) || visible(TASKS)){
+            如果(now/100!=second || event==EV_SHOW){
+                refresh_app(TASKS);
+                如果(visible(PC)) invalidate(PC);
+                如果(visible(TASKS)) invalidate(TASKS);
+            }
+        }
+        second=now/100;
+        如果(picked!=DESKTOP && !carrying && hold_until>now && delay>hold_until-now)
+            delay=hold_until-now;
+        如果(ticking && visible(WATCH)){
+            u64 current=watch_value(now);
+            如果(current/10!=previous){
+                设 w:A3矩形* = &windows[WATCH];
+                A3_刷新区域(w->x+w->w/2-90,clock_y(),180,56);
+            }
+            previous=current/10;
+            如果(delay>10-current%10) delay=10-current%10;
+        }
+        如果(advance_motion(now)) delay=2;
+        如果(menu){
+            i32 offset=easing(now,menu_start)/12;
+            如果(offset!=menu_offset){menu_offset=offset;redraw();}
+            如果(offset>0) delay=2;
+        }
+        如果(dragging && preview_mode!=0 && preview_animating){
+            redraw();
+            如果(now>=preview_tick+14) preview_animating=假;
+            否则 delay=2;
+        }
+        bool capturing=grab_frame;
+        compose(now);
+        如果(capturing) compose(now);
+    }
+};

@@ -1,0 +1,39 @@
+// 黑底白字。灰度只用于轮廓抗锯齿，RGBX 和 BGRX 的写法相同。
+声明 pixel(fb:Framebuffer*,x:u32,y:u32,gray:u32)->void {
+    如果(x>=fb->width || y>=fb->height) 返回;
+    内存.易失写32(转换(u32*,fb->base)+usize(y)*fb->stride+x,gray*0x010101);
+};
+
+声明 clear_display(fb:Framebuffer*)->void {
+    设 dst:u32* = 转换(u32*,fb->base);
+    循环(u32 y=0;y<fb->height;y++){
+        循环(u32 x=0;x<fb->width;x++){内存.易失写32(dst+x,0);}
+        dst+=fb->stride;
+    }
+};
+
+声明 mask_row(fb:Framebuffer*,left:u32,y:u32,bits:u64)->void {
+    循环(u32 j=0;j<16;j++){
+        u32 a=u32((bits>>(4*j))&15);
+        如果(a!=0) pixel(fb,left+j,y,a*17);
+    }
+};
+
+声明 label(fb:Framebuffer*,key:u32,cx:u32,top:u32)->void {
+    循环(u32 y=0;y<32;y++){
+        循环(u32 i=0;i<12;i++){
+            mask_row(fb,cx-96+i*16,top+y,label_masks[key*384+y*12+i]);
+        }
+    }
+};
+
+声明 draw_text(fb:Framebuffer*,text:u8*,left:u32,top:u32)->void {
+    假如(*text!=0 && *text!=10 && left+13<=fb->width){
+        如果(*text>=32 && *text<=126){
+            u32 k=u32(*text)-32;
+            循环(u32 y=0;y<20;y++){mask_row(fb,left-3,top+y,glyph_masks[k*20+y]);}
+        }
+        text++;
+        left+=10;
+    }
+};

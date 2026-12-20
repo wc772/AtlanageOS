@@ -1,0 +1,147 @@
+导入.文件("../runtime/utf8.at");
+导入.文件("../runtime/glyph_cache.at");
+
+声明 load_glyph_block(block:u32,data:u8*)->u64 {返回 read_asset(block,data);};
+
+// 只在用户进程交还输入权后绘制。每个汉字占两列，后半列为 WIDE_TAIL。
+易失 bool console_dirty=假;
+bool line_pending=假;
+u16 console_lines[64][121];
+bool changed[64];
+u32 cols=80,rows=24,pen_x=0,pen_y=0;
+u32 caret_row=0,caret_col=0;
+声明 console_caret(back:usize)->void {
+    changed[caret_row]=真;
+    u32 pos=pen_y*cols+pen_x;
+    如果(back>0 && back<=pos && back<=543){
+        pos-=u32(back);caret_row=pos/cols;caret_col=pos%cols;
+    } 否则 {caret_row=pen_y;caret_col=pen_x;}
+    changed[caret_row]=真;
+};
+u32 console_left=0,console_top=0;
+
+声明 console_init(fb:Framebuffer*)->void {
+    如果(fb->base==0) 返回;
+    console_left=fb->height/16;
+    如果(console_left>40) console_left=40;
+    console_top=console_left+56;
+    cols=(fb->width-2*console_left-10)/10;
+    如果(cols>120) cols=120;
+    rows=(fb->height-console_top-console_left)/26;
+    如果(rows>64) rows=64;
+};
+
+声明 next_line()->void {
+    pen_x=0;
+    如果(pen_y+1<rows){
+        pen_y++;
+    } 否则 {
+        内存.移动(&console_lines[0][0],&console_lines[1][0],(rows-1)*布局.大小(u16[121]));
+        内存.清零(console_lines[pen_y],布局.大小(u16[121]));
+        循环(u32 i=0;i<rows;i++){changed[i]=真;}
+    }
+    changed[pen_y]=真;
+};
+
+声明 console_append(text:u8*,bytes:usize)->void {
+    changed[pen_y]=真;
+    循环(usize i=0;i<bytes;i++){
+        u32 c=text[i];
+        如果(c==10){
+            next_line();
+        } 又如果(c==8){
+            如果(pen_x==0 && pen_y!=0){
+                pen_y--;
+                pen_x=cols;
+            }
+            如果(pen_x!=0){
+                pen_x--;
+                如果(pen_x!=0 && console_lines[pen_y][pen_x]==WIDE_TAIL) pen_x--;
+                console_lines[pen_y][pen_x]=0;
+            }
+        } 否则 {
+            i32 n=UTF8_长度(text+i,i32(bytes-i));
+            如果(n==3){
+                c=UTF8_三字节(text+i);
+                如果(c==WIDE_TAIL) c=63;
+            } 又如果(c<32 || c>126) c=63;
+            i+=usize(n-1);
+            如果(pen_x==cols || (c>127 && pen_x+1==cols)) next_line();
+            console_lines[pen_y][pen_x++]=u16(c);
+            如果(c>127) console_lines[pen_y][pen_x++]=WIDE_TAIL;
+            console_lines[pen_y][pen_x]=0;
+        }
+        changed[pen_y]=真;
+    }
+    console_caret(0);
+};
+
+声明 console_row(fb:Framebuffer*,line:u16*,x:u32,y:u32)->void {
+    循环(u32 j=0;j<cols && line[j]!=0;j++){
+        u32 cp=line[j],left=x+10*j;
+        如果(cp==WIDE_TAIL) 继续;
+        如果(cp>127){
+            设 mask:u8* = A3_字形资源(cp);
+            如果(mask!=空){
+                循环(u32 row=0;row<24;row++){
+                    mask_row(fb,left,y-2+row,内存.读64(mask));
+                    mask_row(fb,left+16,y-2+row,内存.读16(mask+8));
+                    mask+=10;
+                }
+                继续;
+            }
+            cp=63;
+        }
+        循环(u32 k=0;k<20;k++) {mask_row(fb,left-3,y+k,glyph_masks[(cp-32)*20+k]);}
+    }
+};
+
+声明 console_view(fb:Framebuffer*,full:bool)->void {
+    u32 x=console_left;
+    如果(full){
+        clear_display(fb);
+        small_logo(fb,x,x);
+        draw_text(fb,转换(u8*,"Ashell"),x+88,x+1);
+        key_hint(fb,fb->width-x-90,x-5,转换(u8*,"Esc"),LABEL_BACK);
+    }
+    循环(u32 i=0;i<rows;i++){
+        如果(!full && !changed[i]) 继续;
+        u32 y=console_top+i*26;
+        如果(!full){
+            循环(u32 row=0;row<24;row++){
+                循环(u32 j=0;j<cols*10+13;j++){pixel(fb,x-3+j,y-2+row,0);}
+            }
+        }
+        console_row(fb,console_lines[i],x,y);
+        changed[i]=假;
+    }
+    u32 cursor_x=x+10*caret_col,cursor_y=console_top+26*caret_row;
+    循环(u32 k=0;k<16;k++){
+        pixel(fb,cursor_x,cursor_y+2+k,255);
+        pixel(fb,cursor_x+1,cursor_y+2+k,255);
+    }
+    console_dirty=假;
+    如果(line_pending && !shell_busy()){
+        line_pending=假;
+        serial_print(转换(u8*,"AOS:ASHELL_LINE\r\n"));
+    }
+};
+
+声明 shell_busy()->bool {
+    u32 state=tasks[ASHELL_PID-1].state;
+    返回 state==READY || state==WAIT_CHILD || state==SLEEPING;
+};
+
+声明 shell_key(key:u8)->void {
+    设 task:Process* = &tasks[ASHELL_PID-1];
+    不安全 {
+        硬件.关中断();
+        如果(task->state==WAIT_KEY){
+            如果(key==10) line_pending=真;
+            task->context.rax=key;
+            task->state=READY;
+            汇编("int 0x81");
+        }
+        硬件.开中断();
+    }
+};

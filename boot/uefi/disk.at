@@ -1,0 +1,55 @@
+// 从当前 EFI 程序所在的卷读取 \AOS\KERNEL.SYS，不依赖设备枚举顺序。
+声明 open_boot_file(boot:BootServices*,image:p,path:u8*)->File* {
+    p loaded=空,volume=空;
+    如果(boot->handle(image,&loaded_guid,&loaded)!=0 || loaded==空) 返回 空;
+    设 device:p = 转换(LoadedImage*,loaded)->device;
+    如果(boot->handle(device,&fs_guid,&volume)!=0 || volume==空) 返回 空;
+    设 fs:FileSystem* = volume;
+    设 root:File* = 空;
+    如果(fs->open_volume(fs,&root)!=0 || root==空) 返回 空;
+    u16 name[32];
+    循环(usize i=0;path[i]!=0 && i<31;i++){name[i]=path[i];}
+    设 file:File* = 空;
+    u64 status=root->open(root,&file,name,1,0);
+    root->close(root);
+    如果(status!=0) 返回 空;
+    返回 file;
+};
+
+// 常规开发使用两块独立盘；发行介质携带只读程序包，Live 模式另分配临时数据卷。
+声明 read_media(boot:BootServices*,image:p,info:BootInfo*)->bool {
+    设 cfg:File* = open_boot_file(boot,image,转换(u8*,"\\AOS\\MEDIA.BIN"));
+    如果(cfg==空) 返回 真;
+    usize len=8;
+    u64 error=cfg->read(cfg,&len,&info->media_kind);
+    cfg->close(cfg);
+    如果(error!=0 || len!=8 || info->media_kind<1 || info->media_kind>4) 返回 假;
+    设 f:File* = open_boot_file(boot,image,转换(u8*,"\\AOS\\PROGRAMS.RAW"));
+    如果(f==空) 返回 假;
+    如果(boot->alloc(0,EFI_LOADER_DATA,PROGRAM_MAPPING/PAGE_BYTES,&info->programs_base)!=0){
+        f->close(f);返回 假;
+    }
+    len=PROGRAM_BYTES+1;
+    error=f->read(f,&len,转换(p,info->programs_base));
+    f->close(f);
+    如果(error!=0 || len!=PROGRAM_BYTES) 返回 假;
+    如果(info->media_kind==1){
+        如果(boot->alloc(0,EFI_LOADER_DATA,LIVE_MAPPING/PAGE_BYTES,&info->live_base)!=0) 返回 假;
+        内存.清零(转换(p,info->live_base),LIVE_MAPPING);
+    }
+    返回 真;
+};
+
+声明 read_kernel(boot:BootServices*,file:File*,info:BootInfo*)->usize {
+    usize size=0,buffer=0;
+    如果(file->seek(file,0xffffffffffffffff)!=0 || file->tell(file,&size)!=0 ||
+       size==0 || size>16777216 || file->seek(file,0)!=0) 返回 0;
+    usize pages=(size+PAGE_BYTES-1)/PAGE_BYTES;
+    如果(boot->alloc(0,EFI_LOADER_DATA,pages,&buffer)!=0) 返回 0;
+    usize actual=size,entry_addr=0;
+    如果(file->read(file,&actual,转换(p,buffer))==0 && actual==size){
+        entry_addr=load_pe(boot,转换(u8*,buffer),size,info);
+    }
+    boot->free_pages(buffer,pages);
+    返回 entry_addr;
+};

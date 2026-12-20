@@ -1,0 +1,225 @@
+导入.文件("mouse.at");
+预处理.有 TIMER_VECTOR 32
+预处理.有 KEY_VECTOR 33
+预处理.有 MOUSE_VECTOR 44
+预处理.有 KEY_CAP 128
+预处理.有 KEY_ESC 1
+预处理.有 KEY_F1 2
+预处理.有 KEY_F2 3
+预处理.有 KEY_F3 4
+预处理.有 KEY_F4 5
+易失 u64 system_ticks=0;
+易失 u32 key_in=0;
+易失 u32 key_out=0;
+易失 u32 key_irqs=0;
+u64* key_queue=空;
+
+// PS/2 Set 1。先处理按下和释放，再把已翻译的字符放入队列。
+u8 shift_keys=0,ctrl_keys=0,alt_keys=0,meta_keys=0;
+bool meta_chord=假;
+声明 system_combo(c:u8)->u8 {
+    如果(c==100) 返回 KEY_PEEK;
+    如果(c==110) 返回 KEY_CENTER;
+    如果(c==105) 返回 KEY_SETTINGS;
+    如果(c==101) 返回 KEY_FILES;
+    如果(c==113 || c==97) 返回 KEY_QUICK;
+    如果(c==112) 返回 KEY_SCREENSHOT;
+    如果(c==118) 返回 KEY_CLIPBOARD;
+    如果(c==122) 返回 KEY_LAYOUT;
+    如果(c==108) 返回 KEY_LOCK;
+    如果(c==115) 返回 KEY_APPS;
+    返回 0;
+};
+声明 control_combo(c:u8)->u8 {
+    如果(c==97) 返回 KEY_SELECT_ALL;
+    如果(c==99) 返回 KEY_COPY;
+    如果(c==120) 返回 KEY_CUT;
+    如果(c==118) 返回 KEY_PASTE;
+    如果(c==115) 返回 KEY_SAVE;
+    如果(c==122) 返回 KEY_UNDO;
+    如果(c==121) 返回 KEY_REDO;
+    返回 system_combo(c);
+};
+bool caps_lock=假;
+bool extended_key=假;
+声明 decode_key(scan:u8)->u8 {
+    如果(scan==0xe0){extended_key=真;返回 0;}
+    如果(extended_key && (scan==91 || scan==92 || scan==219 || scan==220)){
+        extended_key=假;
+        u8 bit=1;如果((scan&127)==92) bit=2;
+        如果(scan<128){
+            如果(meta_keys==0) meta_chord=假;
+            meta_keys|=bit;
+        } 否则 {
+            bool tap=meta_keys!=0 && !meta_chord;
+            meta_keys&=u8(3-bit);
+            如果(meta_keys==0 && tap) 返回 KEY_APPS;
+        }
+        返回 0;
+    }
+    如果(meta_keys!=0 && scan<128) meta_chord=真;
+    如果(scan==56 || scan==184){
+        u8 bit=1;如果(extended_key) bit=2;
+        如果(scan==56) alt_keys|=bit;否则 alt_keys&=u8(3-bit);
+        extended_key=假;返回 0;
+    }
+    如果(scan==29 || scan==157){
+        u8 bit=1;如果(extended_key) bit=2;
+        如果(scan==29) ctrl_keys|=bit;否则 ctrl_keys&=u8(3-bit);
+        extended_key=假;返回 0;
+    }
+    如果(extended_key){
+        extended_key=假;
+        如果(scan==28) 返回 10;
+        如果(scan==55) 返回 KEY_SCREENSHOT;
+        如果(ctrl_keys!=0 && (scan==75 || scan==77)){
+            如果(shift_keys!=0){如果(scan==75) 返回 KEY_SEND_PREV;返回 KEY_SEND_NEXT;}
+            如果(scan==75) 返回 KEY_DESK_PREV;
+            返回 KEY_DESK_NEXT;
+        }
+        如果(meta_keys!=0 && scan==75) 返回 KEY_SNAP_LEFT;
+        如果(meta_keys!=0 && scan==77) 返回 KEY_SNAP_RIGHT;
+        如果(meta_keys!=0 && scan==72) 返回 KEY_MAXIMIZE;
+        如果(meta_keys!=0 && scan==80) 返回 KEY_MINIMIZE;
+        如果(shift_keys!=0 && scan==75) 返回 KEY_SELECT_LEFT;
+        如果(shift_keys!=0 && scan==77) 返回 KEY_SELECT_RIGHT;
+        如果(scan==75) 返回 KEY_LEFT;
+        如果(scan==77) 返回 KEY_RIGHT;
+        如果(scan==83) 返回 KEY_DELETE;
+        如果(scan==71) 返回 KEY_HOME;
+        如果(scan==79) 返回 KEY_END;
+        如果(scan==72) 返回 KEY_UP;
+        如果(scan==80) 返回 KEY_DOWN;
+        返回 0;
+    }
+    如果(scan==42) shift_keys|=1;
+    如果(scan==54) shift_keys|=2;
+    如果(scan==170) shift_keys&=2;
+    如果(scan==182) shift_keys&=1;
+    如果(scan==58) caps_lock=!caps_lock;
+    如果(scan==1 && ctrl_keys!=0) 返回 KEY_APPS;
+    如果(scan==1) 返回 KEY_ESC;
+    如果(scan==62 && alt_keys!=0) 返回 KEY_CLOSE;
+    如果(scan==15 && alt_keys!=0) 返回 KEY_SWITCH;
+    如果(scan==15 && (ctrl_keys!=0 || meta_keys!=0)) 返回 KEY_OVERVIEW;
+    如果(scan>=59 && scan<=62) 返回 u8(KEY_F1+scan-59);
+    如果(scan>=63 && scan<=67) 返回 u8(KEY_APPS+scan-63);
+    如果(scan==68) 返回 KEY_MAXIMIZE;
+    如果(scan==87) 返回 KEY_SNAP_LEFT;
+    如果(scan==88) 返回 KEY_SNAP_RIGHT;
+    如果(scan==15) 返回 9;
+    如果(scan==14) 返回 8;
+    如果(scan==28) 返回 10;
+    如果(scan==57) 返回 32;
+    // 每行之间保留扫描码空位。数字键盘、组合键前缀不作为普通输入。
+    如果(scan<2 || scan>53 || scan==15 || scan==29 || scan==42) 返回 0;
+    设 normal:u8* = 转换(u8*,"1234567890-=  qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./");
+    设 shifted:u8* = 转换(u8*,"!@#$%^&*()_+  QWERTYUIOP{}  ASDFGHJKL:\"~ |ZXCVBNM<>?");
+    u8 base=normal[scan-2];
+    如果(base==118 && ctrl_keys!=0 && alt_keys!=0) 返回 KEY_CLIPBOARD;
+    如果(base==115 && shift_keys!=0 && (ctrl_keys!=0 || meta_keys!=0)) 返回 KEY_SNIP;
+    如果(meta_keys!=0) 返回 system_combo(base);
+    如果(ctrl_keys!=0) 返回 control_combo(base);
+    如果((shift_keys!=0)!=(caps_lock && base>=97 && base<=122)) 返回 shifted[scan-2];
+    返回 base;
+};
+
+声明 apic_write(reg:usize,value:u32)->void {
+    内存.易失写32(转换(p,LAPIC_BASE+reg),value);
+};
+
+声明 ioapic_write(reg:u32,value:u32)->void {
+    内存.易失写32(转换(p,IOAPIC_BASE),reg);
+    内存.易失写32(转换(p,IOAPIC_BASE+16),value);
+};
+
+声明 queue_key(key:u64)->void {
+    u32 next=(key_in+1)%KEY_CAP;
+    如果(key!=0 && next!=key_out){
+        key_queue[key_in]=key;
+        内存.编译屏障();
+        key_in=next;
+    }
+};
+声明 handle_irq(vector:usize)->bool {
+    如果(vector==255) 返回 真;
+    如果(vector==241){apic_write(0xb0,0);返回 真;}
+    如果(vector==TIMER_VECTOR){
+        system_ticks++;
+        usb_poll();
+    } 又如果(vector==KEY_VECTOR || vector==MOUSE_VECTOR){
+        key_irqs++;
+        不安全 {
+            u8 status=硬件.读端口8(0x64);
+            如果((status&1)!=0){
+                u8 code=硬件.读端口8(0x60);
+                u64 key=0;
+                如果((status&0xe0)==0) key=decode_key(code);
+                又如果((status&0xe0)==32) key=decode_pointer(code);
+                queue_key(key);
+            }
+        }
+    } 否则 {返回 假;}
+    apic_write(0xb0,0);
+    返回 真;
+};
+
+声明 irq_init()->bool {
+    如果(key_queue==空) key_queue=heap_alloc(KEY_CAP*布局.大小(u64));
+    如果(key_queue==空) 返回 假;
+    不安全 {
+        u64 config=硬件.读MSR(0x1b);
+        如果((config&PTE_ADDR)!=LAPIC_BASE || (config&0xc00)!=0x800) 返回 假;
+        硬件.写端口8(0x21,0xff);
+        硬件.写端口8(0xa1,0xff);
+        apic_write(0x80,0);
+        apic_write(0xf0,0x1ff);
+        apic_write(0x320,0x10000);
+        apic_write(0x350,0x10000);
+        apic_write(0x360,0x400);
+        u32 target=内存.易失读32(转换(p,LAPIC_BASE+0x20))&0xff000000;
+        内存.易失写32(转换(p,IOAPIC_BASE),1);
+        u32 last=(内存.易失读32(转换(p,IOAPIC_BASE+16))>>16)&255;
+        如果(last<2 || last>119) 返回 假;
+        循环(u32 i=0;i<=last;i++){ioapic_write(0x10+i*2,0x10000);}
+        ioapic_write(0x15,target);
+        ioapic_write(0x14,TIMER_VECTOR);
+        ioapic_write(0x13,target);
+        ioapic_write(0x12,KEY_VECTOR);
+        如果(last>=12 && mouse_init()){
+            ioapic_write(0x29,target);
+            ioapic_write(0x28,MOUSE_VECTOR);
+        }
+        // PIT 输入 1193182 Hz，模式 2，除数 11932，约每 10 ms 一次。
+        硬件.写端口8(0x43,0x34);
+        硬件.写端口8(0x40,11932&255);
+        硬件.写端口8(0x40,11932>>8);
+        硬件.开中断();
+    }
+    u64 start=clock_ticks();
+    假如(system_ticks<3){
+        如果(clock_ticks()-start>4000000000) 返回 假;
+        不安全 {硬件.暂停();}
+    }
+    timer_ready=真;
+    返回 真;
+};
+
+// 关中断检查队列，STI 的中断延迟覆盖紧邻的 HLT，不会错过刚到达的按键。
+声明 wait_input(last_second:u64,last_sample:u64,shell:bool,windows:bool)->u64 {
+    不安全 {
+        硬件.关中断();
+        假如((key_out==key_in || (shell && shell_busy() && key_queue[key_out]!=KEY_ESC)) &&
+           !(windows && refresh_at!=0 && system_ticks>=refresh_at) &&
+           !(shell && console_dirty && !shell_busy()) && system_ticks/100==last_second && samples==last_sample){
+            汇编("sti\nhlt\ncli");
+        }
+        u64 key=0;
+        如果(key_out!=key_in && (!shell || !shell_busy() || key_queue[key_out]==KEY_ESC)){
+            key=key_queue[key_out];
+            key_out=(key_out+1)%KEY_CAP;
+        }
+        硬件.开中断();
+        返回 key;
+    }
+};

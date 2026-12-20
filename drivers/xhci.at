@@ -1,0 +1,181 @@
+// 所有环位于永久保留的内核页，运行期间只由 BSP 的时钟入口消费事件。
+紧凑 C结构 XTrb { ptr:u64; bytes:u32; control:u32; };
+编译期断言(布局.大小(XTrb)==16);
+对齐(4096) XTrb x_commands[256];
+对齐(4096) XTrb x_events[256];
+对齐(4096) XTrb x_control[2][256];
+对齐(4096) XTrb x_interrupt[2][256];
+对齐(4096) u8 x_context[2][4096];
+对齐(4096) u8 x_input[4096];
+对齐(4096) u64 x_devices[256];
+对齐(64) u64 x_erst[2];
+对齐(64) u8 x_config[256],x_reports[2][8];
+usize x_base=0,x_op=0,x_intr=0,x_bell=0;
+u32 x_cycle=1,x_consume=0,x_command_pos=0;
+u32 x_slot[2],x_ctrl_pos[2],x_int_pos[2],x_toggle[2],x_length[2],x_endpoint[2];
+XTrb x_event;
+
+声明 x_write64(base:usize,reg:usize,n:u64)->void {
+    mm_write(base,reg,u32(n));mm_write(base,reg+4,u32(n>>32));
+};
+声明 x_trb(t:XTrb*,ptr:u64,length:u32,flags:u32)->void {
+    t->ptr=ptr;t->bytes=length;
+    内存.屏障();
+    内存.易失写32(&t->control,flags);
+};
+声明 x_pop()->bool {
+    设 next:XTrb* = &x_events[x_consume];
+    如果((内存.易失读32(&next->control)&1)!=x_cycle) 返回 假;
+    内存.屏障();内存.复制(&x_event,next,16);
+    x_consume++;
+    如果(x_consume==256){x_consume=0;x_cycle^=1;}
+    x_write64(x_intr,24,usize(&x_events[x_consume])|8);
+    返回 真;
+};
+声明 x_wait(kind:u32,ptr:usize)->bool {
+    u64 until=system_ticks+50;
+    假如(system_ticks<until){
+        如果(!x_pop()){不安全 {硬件.停机();}继续;}
+        如果(((x_event.control>>10)&63)!=kind || x_event.ptr!=ptr) 继续;
+        如果(x_event.bytes>>24==1) 返回 真;
+        serial_value(转换(u8*,"XHCI:ERROR="),x_event.bytes>>24);
+        返回 假;
+    }
+    serial_value(转换(u8*,"XHCI:TIMEOUT="),kind);
+    返回 假;
+};
+声明 x_command(kind:u32,slot:u32,ptr:usize)->bool {
+    如果(x_command_pos>=255) 返回 假;
+    设 trb:XTrb* = &x_commands[x_command_pos++];
+    x_trb(trb,ptr,0,(slot<<24)|(kind<<10)|1);
+    内存.屏障();mm_write(x_bell,0,0);
+    返回 x_wait(33,usize(trb));
+};
+声明 x_request(index:u32,request:u16,value:u16,len:u32)->bool {
+    设 ring:XTrb* = &x_control[index][0];
+    u32 at=x_ctrl_pos[index];
+    如果(at>250 || len>256) 返回 假;
+    u32 flags=0x841;
+    如果(len!=0) flags|=0x30000;
+    x_trb(ring+at,u64(request)|(u64(value)<<16)|(u64(len)<<48),8,flags);
+    at++;
+    flags=0x11021;
+    如果(len!=0){
+        内存.清零(x_config,256);
+        x_trb(ring+at,usize(x_config),len,0x10c01);at++;flags=0x1021;
+    }
+    x_trb(ring+at,0,0,flags);x_ctrl_pos[index]=at+1;
+    内存.屏障();mm_write(x_bell,4*x_slot[index],1);
+    返回 x_wait(32,usize(ring+at));
+};
+声明 x_arm(index:u32)->void {
+    设 ring:XTrb* = &x_interrupt[index][0];
+    u32 at=x_int_pos[index],cycle=x_toggle[index];
+    如果(at==254){
+        x_trb(ring+255,usize(ring),0,0x1802|cycle);
+        x_int_pos[index]=0;x_toggle[index]^=1;
+    } 否则 x_int_pos[index]=at+1;
+    x_trb(ring+at,usize(&x_reports[index][0]),x_length[index],0x424|cycle);
+    内存.屏障();mm_write(x_bell,4*x_slot[index],x_endpoint[index]);
+};
+声明 xhci_poll()->void {
+    循环(u32 n=0;n<32 && x_pop();n++){
+        如果(((x_event.control>>10)&63)!=32) 继续;
+        循环(u32 i=0;i<2;i++){
+            如果(usb_protocol[i]==0 || x_slot[i]!=(x_event.control>>24) ||
+               x_endpoint[i]!=((x_event.control>>16)&31)) 继续;
+            u32 status=x_event.bytes>>24,left=x_event.bytes&0xffffff;
+            如果((status!=1 && status!=13) || left>x_length[i]){usb_protocol[i]=0;继续;}
+            hid_report(usb_protocol[i],&x_reports[i][0],x_length[i]-left);
+            x_arm(i);
+        }
+    }
+};
+声明 x_device(port:u32,index:u32)->u32 {
+    usize reg=0x400+(port-1)*16;
+    u32 state=mm_read(x_op,reg);
+    如果((state&1)==0) 返回 0;
+    mm_write(x_op,reg,(state&0x200)|16);
+    如果(!mm_wait(x_op,reg,18,2)) 返回 0;
+    u32 speed=(mm_read(x_op,reg)>>10)&15;
+    如果(speed<1 || speed>3 || !x_command(9,0,0)) 返回 0;
+    u32 slot=x_event.control>>24;
+    如果(slot==0 || slot>8) 返回 0;
+    x_slot[index]=slot;
+    x_devices[slot]=usize(&x_context[index][0]);
+    内存.清零(x_input,4096);
+    内存.写32(x_input+4,3);
+    内存.写32(x_input+32,(speed<<20)|(1<<27));
+    内存.写32(x_input+36,port<<16);
+    u32 packet=8;如果(speed==3) packet=64;
+    内存.写32(x_input+68,(packet<<16)|38);
+    内存.写64(x_input+72,usize(&x_control[index][0])|1);
+    内存.写32(x_input+80,8);
+    如果(!x_command(11,slot,usize(x_input))) 返回 0;
+    如果(!x_request(index,0x0680,0x0200,9) || x_config[1]!=2 || x_config[4]!=1) 返回 0;
+    u32 size=内存.读16(x_config+2);
+    如果(size<25 || size>256 || !x_request(index,0x0680,0x0200,size)) 返回 0;
+    u32 at=0,protocol=0,ep=0,interval=0;
+    假如(at+2<=size){
+        u32 n=x_config[at],kind=x_config[at+1];
+        如果(n<2 || at+n>size) 返回 0;
+        设 d:u8* = x_config+at;
+        如果(kind==4 && n>=9 && d[2]==0 && d[3]==0 && d[5]==3 && d[6]==1) protocol=d[7];
+        如果(kind==5 && n>=7 && protocol!=0 && d[2]>128 && d[2]<144 && d[3]==3){
+            ep=(d[2]&15)*2+1;packet=内存.读16(d+4);interval=d[6];跳出;
+        }
+        at+=n;
+    }
+    如果((protocol!=1 && protocol!=2) || packet==0 || packet>64 || ep==0 || interval==0) 返回 0;
+    u16 configuration=x_config[5];
+    如果(!x_request(index,0x0900,configuration,0) || !x_request(index,0x0b21,0,0)) 返回 0;
+    u32 period=3;
+    如果(speed==3){period=interval-1;如果(period>15) 返回 0;}
+    否则 {假如(interval>1){interval>>=1;period++;}}
+    内存.清零(x_input,4096);
+    内存.写32(x_input+4,(u32(1)<<ep)|1);
+    内存.复制(x_input+32,&x_context[index][0],32);
+    内存.写32(x_input+32,(speed<<20)|(ep<<27));
+    设 endpoint:u8* = x_input+32*(ep+1);
+    内存.写32(endpoint,period<<16);
+    内存.写32(endpoint+4,(packet<<16)|62);
+    内存.写64(endpoint+8,usize(&x_interrupt[index][0])|1);
+    内存.写32(endpoint+16,(packet<<16)|packet);
+    如果(!x_command(12,slot,usize(x_input))) 返回 0;
+    x_length[index]=4;
+    如果(protocol==1) x_length[index]=8;
+    如果(x_length[index]>packet) x_length[index]=packet;
+    x_endpoint[index]=ep;x_toggle[index]=1;
+    返回 protocol;
+};
+声明 xhci_init()->void {
+    u32 bar=pci_read(10,16);
+    usize base=bar&0xfffffff0;
+    如果((bar&6)==4) base|=usize(pci_read(10,20))<<32;
+    x_base=storage_enable(10,0,base,16384);
+    如果(x_base==0 || (mm_read(x_base,16)&4)!=0) 返回;
+    x_op=x_base+(mm_read(x_base,0)&255);
+    u32 ports=mm_read(x_base,4)>>24;
+    u32 bell=mm_read(x_base,20)&0xfffffffc,run=mm_read(x_base,24)&0xffffffe0;
+    如果(ports==0 || ports>32 || bell>0x3f00 || run>0x3f00 ||
+       (mm_read(x_base,8)&0xffe00000)!=0) 返回;
+    x_intr=x_base+run+32;x_bell=x_base+bell;
+    mm_write(x_op,0,0);
+    如果(!mm_wait(x_op,4,1,1)) 返回;
+    mm_write(x_op,0,2);
+    如果(!mm_wait(x_op,0,2,0) || !mm_wait(x_op,4,0x800,0)) 返回;
+    mm_write(x_op,56,8);
+    x_write64(x_op,48,usize(x_devices));x_write64(x_op,24,usize(x_commands)|1);
+    x_erst[0]=usize(x_events);x_erst[1]=256;
+    mm_write(x_intr,8,1);x_write64(x_intr,24,usize(x_events));x_write64(x_intr,16,usize(x_erst));
+    内存.屏障();mm_write(x_op,0,1);
+    如果(!mm_wait(x_op,4,1,0)) 返回;
+    u32 count=0;
+    循环(u32 port=1;port<=ports && count<2;port++){
+        如果((mm_read(x_op,0x400+(port-1)*16)&1)==0) 继续;
+        usb_protocol[count]=x_device(port,count);count++;
+    }
+    循环(u32 i=0;i<2;i++){如果(usb_protocol[i]!=0) x_arm(i);}
+    serial_value(转换(u8*,"XHCI:HID="),usb_protocol[0]+usb_protocol[1]*16);
+    usb_online=真;
+};

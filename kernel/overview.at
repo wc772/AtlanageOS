@@ -1,0 +1,187 @@
+// 系统页只显示当前页池、显示模式和内核运行时间。技术事件单独放在 F1。
+导入.文件("widgets.at");
+
+声明 number(fb:Framebuffer*,value:usize,x:u32,y:u32)->u32 {
+    u8 digits[21];
+    u32 end=20;
+    若 {
+        end--;
+        digits[end]=u8(48+value%10);
+        value=value/10;
+    } 假如(value!=0);
+    draw_text(fb,digits+end,x,y);
+    返回 x+(20-end)*10;
+};
+
+预处理.有 HOME_VIEW 0
+预处理.有 LOG_VIEW 1
+预处理.有 TASK_VIEW 2
+预处理.有 SHELL_VIEW 3
+预处理.有 WINDOW_VIEW 4
+
+声明 task_rows(fb:Framebuffer*)->void {
+    u32 cx=fb->width/2,top=fb->height/2-62,space=124;
+    u32 step=40;
+    如果(fb->height<320){top=64;step=32;}
+    如果(fb->width<440) space=96;
+    u32 y=top;
+    循环(usize i=0;i<TASK_COUNT;i++){
+        设 task:Process* = &tasks[i];
+        如果(task->pid==CHECK_PID || task->pid==0 || task->state==EXITED || task->state==FAULTED) 继续;
+        循环(u32 row=0;row<32;row++){
+            循环(u32 col=0;col<space*2+68;col++){
+                pixel(fb,cx-space-34+col,y+row,0);
+            }
+        }
+        u32 status=LABEL_READY;
+        如果(task->state==WAIT_MESSAGE) status=LABEL_WAITING;
+        又如果(task->state==WAIT_KEY || task->state==WAIT_FRAME) status=LABEL_INPUT;
+        又如果(task->state==SLEEPING) status=LABEL_SLEEPING;
+        又如果(task->state==FAULTED) status=LABEL_FAULTED;
+        又如果(task->state==EXITED) status=LABEL_EXITED;
+        如果(task->pid==CLOCK_PID) draw_text(fb,转换(u8*,"1 CLOCK"),cx-space-34,y+6);
+        又如果(task->pid==PULSE_PID) draw_text(fb,转换(u8*,"2 PULSE"),cx-space-34,y+6);
+        又如果(task->pid==ASHELL_PID) draw_text(fb,转换(u8*,"4 Ashell"),cx-space-34,y+6);
+        又如果(task->pid==WINDOW_PID) draw_text(fb,转换(u8*,"5 AUI3"),cx-space-34,y+6);
+        否则 draw_text(fb,task->image,cx-space-34,y+6);
+        label(fb,status,cx,y);
+        number(fb,task->received,cx+space-5,y+6);
+        y+=step;
+    }
+};
+
+声明 system_view(info:BootInfo*,view:u32,seconds:u64)->void {
+    设 fb:Framebuffer* = &info->fb;
+    u32 cx=fb->width/2,cy=fb->height/2;
+    clear_display(fb);
+    u32 margin=fb->height/16;
+    如果(margin>40) margin=40;
+    如果(fb->height>=400){
+        small_logo(fb,margin,margin);
+        draw_text(fb,转换(u8*,"x86-64"),fb->width-margin-60,margin);
+    }
+    如果(view==LOG_VIEW){
+        show_logs(info,margin);
+    } 又如果(view==TASK_VIEW){
+        u32 space=124;
+        如果(fb->width<440) space=96;
+        label(fb,LABEL_TASKS,cx,margin);
+        u32 header=cy-102;
+        如果(fb->height<320) header=32;
+        draw_text(fb,转换(u8*,"PID"),cx-space-34,header+6);
+        label(fb,LABEL_STATE,cx,header);
+        label(fb,LABEL_MESSAGES,cx+space,header);
+        task_rows(fb);
+    } 否则 {
+        如果(fb->height<320) cy=110;
+        u32 top=cy-122;
+        如果(fb->height<320) top=4;
+        label(fb,LABEL_UPTIME,cx,top);
+        draw_uptime(fb,seconds);
+        u32 row=cy+16;
+        如果(fb->height<320) row=cy;
+        stat_icons(fb,cx-132,row);
+        label(fb,LABEL_MEMORY,cx-60,row);
+        u32 right=number(fb,free_count/256,cx+62,row+6);
+        draw_text(fb,转换(u8*,"MiB"),right+10,row+6);
+        label(fb,LABEL_DISPLAY,cx-51,row+44);
+        right=number(fb,fb->width,cx+36,row+50);
+        draw_text(fb,转换(u8*,"x"),right+8,row+50);
+        number(fb,fb->height,right+26,row+50);
+    }
+    u32 hint=fb->height-margin-32;
+    如果(view==HOME_VIEW){
+        如果(fb->width>=600){
+            key_hint(fb,cx-285,hint,转换(u8*,"F1"),LABEL_LOGS);
+            key_hint(fb,cx-128,hint,转换(u8*,"F2"),LABEL_TASKS);
+            key_hint(fb,cx+29,hint,转换(u8*,"F3"),LABEL_ASHELL);
+            key_hint(fb,cx+175,hint,转换(u8*,"F4"),LABEL_WINDOWS);
+        } 否则 {
+            draw_text(fb,转换(u8*,"F1 Log F2 PID F3 Shell F4 UI"),cx-140,hint+6);
+        }
+    } 否则 {
+        key_hint(fb,cx-44,hint,转换(u8*,"Esc"),LABEL_BACK);
+    }
+};
+
+不返回 声明 system_main(info:BootInfo*)->void {
+    u32 view=WINDOW_VIEW;
+    u64 seconds=system_ticks/100;
+    u64 shown=samples;
+    bool first_home=真;
+    clear_display(&info->fb);
+    如果(display_event(&info->fb,EV_SHOW)){
+        serial_print(转换(u8*,"AOS:DESKTOP_READY\r\n"));
+    } 否则 {
+        view=HOME_VIEW;
+        first_home=假;
+        system_view(info,view,sampled_ticks/100);
+        serial_print(转换(u8*,"AOS:WINDOW_OFFLINE\r\n"));
+    }
+    假如(真){
+        如果(sleep_port!=0) suspend_system();
+        如果(lock_requested){
+            gpu_clear();
+            bool change=logout_requested;
+            如果(change && !end_session()) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:LOGOUT"));
+            login_screen(&info->fb);
+            如果(change && !begin_session()) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:LOGIN"));
+            view=WINDOW_VIEW;
+            如果(!display_event(&info->fb,EV_SHOW)) view=HOME_VIEW;
+        }
+        u64 key=wait_input(seconds,shown,view==SHELL_VIEW,view==WINDOW_VIEW);
+        u64 now=system_ticks/100;
+        u64 update=samples,clock=sampled_ticks/100;
+        // 时钟服务意外停止时，内核仍能显示运行时间、响应键盘。
+        如果(now>clock+1) clock=now;
+        bool main_view=view==HOME_VIEW || view==WINDOW_VIEW;
+        如果(view==WINDOW_VIEW && (key==KEY_F1 || key==KEY_F2 || key==KEY_F3 || key==KEY_ESC)) gpu_clear();
+        如果(key==KEY_F1 && main_view){
+            view=LOG_VIEW;
+            system_view(info,view,clock);
+            serial_print(转换(u8*,"AOS:LOG_VIEW\r\n"));
+        } 又如果(key==KEY_F2 && main_view){
+            view=TASK_VIEW;
+            system_view(info,view,clock);
+            serial_value(转换(u8*,"AOS:PROCESS_VIEW="),update);
+        } 又如果(key==KEY_F3 && main_view){
+            view=SHELL_VIEW;
+            console_view(&info->fb,真);
+            serial_print(转换(u8*,"AOS:ASHELL_VIEW\r\n"));
+        } 又如果(key==KEY_F4 && view==HOME_VIEW){
+            clear_display(&info->fb);
+            如果(display_event(&info->fb,EV_SHOW)){
+                view=WINDOW_VIEW;
+                serial_print(转换(u8*,"AOS:WINDOW_VIEW\r\n"));
+            } 否则 {
+                system_view(info,HOME_VIEW,clock);
+                serial_print(转换(u8*,"AOS:WINDOW_OFFLINE\r\n"));
+            }
+        } 又如果(key==KEY_ESC && view!=HOME_VIEW){
+            如果(usb_online) serial_value(转换(u8*,"USB:EVENTS="),hid_events);
+            如果(view==TASK_VIEW) serial_value(转换(u8*,"AOS:PROCESS_ROUNDS="),samples);
+            view=HOME_VIEW;
+            system_view(info,view,clock);
+            如果(first_home){
+                first_home=假;
+                serial_print(转换(u8*,"AOS:SYSTEM_READY\r\n"));
+            } 否则 serial_print(转换(u8*,"AOS:SYSTEM_VIEW\r\n"));
+        } 又如果(view==WINDOW_VIEW){
+            如果(key==0 && refresh_at!=0 && system_ticks>=refresh_at) key=EV_TICK;
+            如果(key>=8 && !display_event(&info->fb,key)){
+                view=HOME_VIEW;
+                system_view(info,view,clock);
+                serial_print(转换(u8*,"AOS:WINDOW_OFFLINE\r\n"));
+            }
+        } 又如果(view==SHELL_VIEW){
+            如果((key>=8 && key<=126) || (key>=KEY_LEFT && key<=KEY_DOWN)) shell_key(u8(key));
+            如果(console_dirty && !shell_busy()) console_view(&info->fb,假);
+        } 又如果(view==HOME_VIEW && (update!=shown || (now!=seconds && clock==now))){
+            draw_uptime(&info->fb,clock);
+        } 又如果(view==TASK_VIEW && update!=shown){
+            task_rows(&info->fb);
+        }
+        shown=update;
+        seconds=now;
+    }
+};

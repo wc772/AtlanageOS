@@ -1,0 +1,103 @@
+// AOSFS v1：目录占第 0 扇区。文件槽按序号定位，目录不存任意磁盘地址。
+预处理.有 PROGRAM_STRIDE 1024
+预处理.有 PROGRAM_SLOTS 15
+C结构 FileSlot {
+    name:u8[24];
+    bytes:u32;
+    bank:u32;
+};
+C结构 Volume {
+    magic:u64;
+    kind:u32;
+    stride:u32;
+    trash:u32; // 数据盘卷头原保留区，旧盘为零；每个位对应一个文件槽。
+    preferences:u8[12]; // 数据盘卷头中的用户态配置，内核不解释其内容。
+    files:FileSlot[15];
+};
+编译期断言(布局.大小(Volume)==SECTOR_BYTES);
+编译期断言(布局.偏移(Volume,preferences)==20);
+编译期断言(布局.偏移(Volume,files)==20+PREF_BYTES);
+编译期断言(布局.大小(FileSlot)==32);
+Volume programs;
+导入.文件("data.at");
+
+
+声明 program_name(name:u8*)->bool {
+    循环(usize i=0;i<24;i++){
+        u8 c=name[i];
+        如果(c==0) 返回 i!=0;
+        如果((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+           c==95 || c==45 || (c==46 && i!=0)) 继续;
+        返回 假;
+    }
+    返回 假;
+};
+
+声明 program_equal(a:u8*,b:u8*)->bool {
+    循环(usize i=0;i<24;i++){
+        如果(a[i]!=b[i]) 返回 假;
+        如果(a[i]==0) 返回 真;
+    }
+    返回 假;
+};
+
+声明 find_file(vol:Volume*,name:u8*)->usize {
+    循环(usize i=0;i<PROGRAM_SLOTS;i++){
+        如果(program_equal(vol->files[i].name,name)) 返回 i;
+    }
+    返回 PROGRAM_SLOTS;
+};
+
+声明 mount_volume(disk:BlockDevice*,vol:Volume*,kind:u32,stride:u32)->bool {
+    如果(disk->sectors!=1+PROGRAM_SLOTS*stride ||
+       !block_io(disk,BLK_READ,0,转换(u8*,vol)) ||
+       vol->magic!=0x315346534f41 || vol->kind!=kind || vol->stride!=stride ||
+       vol->trash>=(1<<PROGRAM_SLOTS) || (kind==1 && vol->trash!=0)) 返回 假;
+    循环(usize i=0;i<PROGRAM_SLOTS;i++){
+        设 f:FileSlot* = &vol->files[i];
+        如果(f->name[0]==0){
+            如果(f->bytes!=0 || f->bank!=0 || (vol->trash&(1<<i))!=0) 返回 假;
+            继续;
+        }
+        如果(!program_name(f->name) || find_file(vol,f->name)!=i) 返回 假;
+        如果(kind==1){
+            如果(f->bank!=0 || f->bytes==0 || f->bytes>PROGRAM_STRIDE*SECTOR_BYTES) 返回 假;
+        } 又如果(f->bank>1 || f->bytes>SECTOR_BYTES) 返回 假;
+    }
+    返回 真;
+};
+
+编译期断言((1+PROGRAM_SLOTS*PROGRAM_STRIDE)*SECTOR_BYTES==PROGRAM_BYTES);
+编译期断言(PROGRAM_MAPPING%PAGE_BYTES==0 && PROGRAM_MAPPING>=PROGRAM_BYTES);
+编译期断言(LIVE_MAPPING%PAGE_BYTES==0 && LIVE_MAPPING>=LIVE_BYTES);
+声明 mount_disks(info:BootInfo*)->bool {
+    如果(info->media_kind==0){
+        如果(!block_init(&program_disk,5,program_queue,假) ||
+           !block_init(&data_disk,6,data_queue,真)) 返回 假;
+    } 否则 {
+        program_disk.backing=转换(u8*,info->programs_base);
+        program_disk.sectors=PROGRAM_BYTES/512;program_disk.online=真;
+        如果(info->media_kind==1){
+            data_disk.backing=转换(u8*,info->live_base);
+            data_disk.sectors=LIVE_BYTES/512;data_disk.online=真;data_disk.writable=真;
+            documents.magic=DATA_MAGIC;documents.generation=1;documents.checksum=directory_sum(&documents);
+            如果(!metadata(&documents,0,BLK_WRITE) || !metadata(&documents,1,BLK_WRITE)) 返回 假;
+        } 又如果(!mount_partition(info->media_kind)) 返回 假;
+        serial_value(转换(u8*,"MEDIA:KIND="),info->media_kind);
+    }
+    serial_print(转换(u8*,"AOS:BLOCK_OK\r\n"));
+    返回 mount_volume(&program_disk,&programs,1,PROGRAM_STRIDE) &&
+         mount_data();
+};
+
+// 只读资源按 asset.0 至 asset.9 分片，内核负责定位磁盘、目录槽和扇区。
+声明 read_asset(block:usize,dst:u8*)->u64 {
+    如果(block>=10*PROGRAM_STRIDE) 返回 CALL_ERROR;
+    u8 name[8]=[97,115,115,101,116,46,48,0];
+    name[6]=u8(48+block/PROGRAM_STRIDE);
+    usize slot=find_file(&programs,name),offset=block%PROGRAM_STRIDE;
+    如果(slot==PROGRAM_SLOTS || offset>=programs.files[slot].bytes/SECTOR_BYTES) 返回 NOT_FOUND;
+    如果(!block_io(&program_disk,BLK_READ,1+slot*PROGRAM_STRIDE+offset,dst)) 返回 CALL_ERROR;
+    返回 0;
+};
+

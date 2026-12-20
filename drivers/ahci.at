@@ -1,0 +1,47 @@
+usize sata=0;
+对齐(4096) u8 sata_cmd[4096];
+声明 sata_command(code:u8,lba:u64,data:bool)->bool {
+    如果(!mm_wait(sata,32,0x88,0) || mm_read(sata,56)!=0) 返回 假;
+    设 fis:u8* = sata_cmd+2048;
+    内存.清零(sata_cmd,32);内存.清零(fis,160);
+    u32 flags=5;
+    如果(code==0x35) flags|=64;
+    如果(data){
+        flags|=0x10000;内存.写64(fis+128,usize(drive_dma));内存.写32(fis+140,511);
+        fis[12]=1;
+    }
+    内存.写32(sata_cmd,flags);内存.写64(sata_cmd+8,usize(fis));
+    fis[0]=0x27;fis[1]=128;fis[2]=code;
+    fis[4]=u8(lba);fis[5]=u8(lba>>8);fis[6]=u8(lba>>16);fis[7]=64;
+    fis[8]=u8(lba>>24);fis[9]=u8(lba>>32);fis[10]=u8(lba>>40);
+    mm_write(sata,16,0xffffffff);内存.屏障();mm_write(sata,56,1);
+    如果(!mm_wait(sata,56,1,0) || (mm_read(sata,16)&0x40000000)!=0 ||
+       (mm_read(sata,32)&1)!=0) 返回 假;
+    内存.屏障();
+    返回 !data || 内存.易失读32(sata_cmd+4)==512;
+};
+声明 sata_init(dev:BlockDevice*)->bool {
+    如果(pci_read(31,0x200)!=0x29228086) 返回 假;
+    usize mmio=pci_read(31,0x224)&0xfffffff0;
+    mmio=storage_enable(31,2,mmio,4096);
+    如果(mmio==0) 返回 假;
+    mm_write(mmio,4,0x80000000);
+    sata=mmio+256;
+    如果((mm_read(mmio,12)&1)==0 || (mm_read(sata,40)&15)!=3) 返回 假;
+    mm_write(sata,20,0);mm_write(sata,24,mm_read(sata,24)&0xfffffffe);
+    如果(!mm_wait(sata,24,0x8000,0)) 返回 假;
+    mm_write(sata,24,mm_read(sata,24)&0xffffffef);
+    如果(!mm_wait(sata,24,0x4000,0)) 返回 假;
+    mm_write(sata,0,u32(usize(sata_cmd)));mm_write(sata,4,u32(usize(sata_cmd)>>32));
+    mm_write(sata,8,u32(usize(sata_cmd)+1024));mm_write(sata,12,u32(usize(sata_cmd)>>32));
+    mm_write(sata,48,0xffffffff);
+    mm_write(sata,24,0x16);mm_write(sata,24,0x17);
+    如果(!sata_command(0xec,0,真) || (内存.读16(drive_dma+166)&1024)==0) 返回 假;
+    dev->sectors=内存.读64(drive_dma+200);
+    返回 真;
+};
+声明 sata_io(op:u32,lba:usize)->bool {
+    如果(op==BLK_FLUSH) 返回 sata_command(0xea,0,假);
+    如果(op==BLK_READ) 返回 sata_command(0x25,lba,真);
+    返回 sata_command(0x35,lba,真);
+};

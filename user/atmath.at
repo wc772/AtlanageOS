@@ -1,0 +1,100 @@
+// 解释器与原生模板共享数值语义。类型号为位宽；无符号类型再加 128。
+预处理.有 AT_BOOL 1
+预处理.有 AT_U64 192
+预处理.有 FRAME_SLOTS 1024
+预处理.有 LOCAL_SLOTS 768
+预处理.有 MAX_FRAMES 64
+i64 workspace[65536];
+编译期断言(布局.大小(i64[65536])==FRAME_SLOTS*MAX_FRAMES*8);
+声明 clear_slots(base:i64*,spec:u32)->void {
+    内存.清零(base+spec%1024,(spec/1024)*8);
+};
+
+不返回 声明 math_error(code:u64)->void {
+    如果(code==0) print_text(转换(u8*,"Division by zero\n"));
+    又如果(code==2) print_text(转换(u8*,"Array index out of bounds\n"));
+    又如果(code==3) print_text(转换(u8*,"Call depth exceeded\n"));
+    否则 print_text(转换(u8*,"Integer overflow\n"));
+    terminate(1);
+};
+声明 checked_value(v:i64,kind:u32)->i64 {
+    u32 from=kind>>8;
+    kind&=255;
+    如果(kind==AT_BOOL){
+        如果(v!=0) 返回 1;
+        返回 0;
+    }
+    如果(v<0 && ((from==AT_U64 && kind!=AT_U64) ||
+       (from!=0 && from!=AT_U64 && kind==AT_U64))) math_error(1);
+    如果(kind==64 || kind==AT_U64) 返回 v;
+    如果(kind>128){
+        如果(v<0 || (u64(v)>>(kind-128))!=0) math_error(1);
+    } 否则 {
+        i64 limit=i64(1)<<(kind-1);
+        如果(v< -limit || v>=limit) math_error(1);
+    }
+    返回 v;
+};
+声明 checked_index(v:i64,count:u32)->i64 {
+    如果(v<0 || u64(v)>=count) math_error(2);
+    返回 v;
+};
+声明 next_frame(base:i64*,offset:u32,count:u32)->i64* {
+    设 next:i64* = base+FRAME_SLOTS;
+    如果(usize(next)>=usize(workspace)+布局.大小(i64[65536])) math_error(3);
+    内存.清零(next,FRAME_SLOTS*8);
+    内存.复制(next,base+offset,count*8);
+    返回 next;
+};
+声明 unsigned_print(n:u64)->void {
+    u8 digits[20];
+    usize start=20;
+    若 {
+        start--;
+        digits[start]=u8(48+n%10);n=n/10;
+    } 假如(n!=0);
+    print_bytes(digits+start,20-start);
+};
+声明 checked_math(a:i64,b:i64,op:u32,kind:u32)->i64 {
+    如果(op==16) 返回 i64(a==b);
+    如果(op==17) 返回 i64(a!=b);
+    如果((op==47 || op==37) && b==0) math_error(0);
+    如果(kind==AT_U64){
+        u64 x=u64(a),y=u64(b);
+        如果(op==18) 返回 i64(x<y);
+        如果(op==19) 返回 i64(x<=y);
+        如果(op==20) 返回 i64(x>y);
+        如果(op==21) 返回 i64(x>=y);
+        如果(op==47) 返回 i64(x/y);
+        如果(op==37) 返回 i64(x%y);
+        如果(op==43 && x>0xffffffffffffffff-y || op==45 && x<y ||
+           op==42 && y!=0 && x>0xffffffffffffffff/y) math_error(1);
+        如果(op==43) 返回 i64(x+y);
+        如果(op==45) 返回 i64(x-y);
+        返回 i64(x*y);
+    }
+    如果(op==18) 返回 i64(a<b);
+    如果(op==19) 返回 i64(a<=b);
+    如果(op==20) 返回 i64(a>b);
+    如果(op==21) 返回 i64(a>=b);
+    i64 high=0x7fffffffffffffff,low= -high-1;
+    如果(op==43){
+        如果(b>0 && a>high-b || b<0 && a<low-b) math_error(1);
+        返回 checked_value(a+b,kind);
+    }
+    如果(op==45){
+        如果(b>0 && a<low+b || b<0 && a>high+b) math_error(1);
+        返回 checked_value(a-b,kind);
+    }
+    如果(op==42){
+        如果((a>0 && (b>high/a || b<low/a)) ||
+           (a<0 && ((b>0 && a<low/b) || (b<0 && a<high/b)))) math_error(1);
+        返回 checked_value(a*b,kind);
+    }
+    如果(a==low && b== -1){
+        如果(op==37) 返回 0;
+        math_error(1);
+    }
+    如果(op==47) 返回 checked_value(a/b,kind);
+    返回 checked_value(a%b,kind);
+};

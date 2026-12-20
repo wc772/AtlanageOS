@@ -1,0 +1,145 @@
+// 每个窗口仅属于一个桌面。rank 用于在切换、显示桌面后恢复原有堆叠顺序。
+u32 overlay=0,overview_row=0,context_id=DESKTOP;
+i32 popup_x=0,popup_y=0;
+bool right_held=假;
+u64 overlay_start=0;
+i32 slide=0;
+u32 task_order[18],task_total=0;
+
+声明 shell_reset()->void {
+    cancel_pick();clear_ime();
+    menu=假;tray=假;over_pin=假;
+    dragging=假;resizing=假;pressed=-1;preview_mode=0;
+    selection_start=-1;title_target=DESKTOP;clicked_index=-1;
+    overlay=0;slide=0;
+};
+
+声明 show_panel(kind:u32)->void {
+    u32 previous=overlay;
+    shell_reset();
+    如果(kind!=previous) overlay=kind;
+    如果(overlay==NEWS_PANEL){unread=假;toast_until=0;news_page=0;}
+    overview_row=0;overlay_start=request(SYS_TICKS,0,0);
+    redraw();
+};
+
+声明 order_windows(all:bool)->void {
+    task_total=0;
+    循环(u32 id=0;id<WINDOW_END;id++){
+        如果(!apps[id].opened || apps[id].desk!=current_desk || (!all && apps[id].minimized)) 继续;
+        u32 k=task_total++;
+        假如(k>0 && apps[task_order[k-1]].rank<apps[id].rank){
+            task_order[k]=task_order[k-1];k--;
+        }
+        task_order[k]=id;
+    }
+    如果(overview_row>=task_total) overview_row=0;
+};
+
+声明 switch_desk(target:u32)->void {
+    shell_reset();
+    current_desk=target%DESKS;
+    order_windows(假);depth=task_total;
+    循环(u32 i=0;i<depth;i++){layers[i]=task_order[depth-1-i];}
+    refocus();layout();
+    如果(active!=DESKTOP) refresh_app(active);
+    animate_window(DESKTOP,3);redraw();
+};
+
+声明 send_to_desk(id:u32,target:u32)->void {
+    如果(id==DESKTOP || id>=WINDOW_END || !apps[id].opened) 返回;
+    apps[id].desk=target%DESKS;
+    apps[id].rank=++top_rank;
+    apps[id].tucked=假;
+    switch_desk(target);
+};
+
+声明 show_desktop()->void {
+    循环(u32 i=0;i<WINDOW_END;i++){
+        如果(!apps[i].opened || apps[i].desk!=current_desk) 继续;
+        如果(depth!=0 && !apps[i].minimized){apps[i].tucked=真;apps[i].minimized=真;}
+        又如果(depth==0 && apps[i].tucked){apps[i].minimized=假;apps[i].tucked=假;}
+    }
+    switch_desk(current_desk);
+};
+
+声明 overview_key(key:u64)->void {
+    order_windows(真);
+    如果(key>=49 && key<=52){switch_desk(u32(key-49));返回;}
+    如果(key==KEY_LEFT || key==KEY_RIGHT){
+        u32 delta=1;如果(key==KEY_LEFT) delta=DESKS-1;
+        switch_desk(current_desk+delta);show_panel(TASK_VIEW_PANEL);返回;
+    }
+    如果(key==8){show_panel(0);返回;}
+    如果(task_total==0) 返回;
+    u32 id=task_order[overview_row];
+    如果(key==10){show_panel(0);launch(id);返回;}
+    如果(key==109){send_to_desk(id,current_desk+1);返回;}
+    如果(key==KEY_CLOSE || key==KEY_DELETE){
+        show_panel(0);launch(id);hide_window(id,真);返回;
+    }
+    如果(key==9 || key==KEY_DOWN) overview_row=(overview_row+1)%task_total;
+    如果(key==KEY_UP) overview_row=(overview_row+task_total-1)%task_total;
+    redraw();
+};
+
+声明 overview_panel(click:bool)->void {
+    order_windows(真);
+    i32 width=lower(748,canvas_w-24),h=lower(524,canvas_h-BAR-16);
+    h=lower(h,202+54*upper(1,i32(task_total)));
+    A3矩形 outer=[(canvas_w-width)/2,BAR+(canvas_h-BAR-h)/2-slide,width,h];
+    i32 left=outer.x+16,top=outer.y+h-42,step=(width-26)/DESKS;
+    如果(click && !A3_命中(&outer,pointer_x,pointer_y)){show_panel(0);返回;}
+    如果(!click){
+        surface(&outer,16,1);
+        A3_标签(left+4,top,local_label(转换(u8*,"任务视图"),转换(u8*,"Task view")));
+        如果(width>=580) A3_标签(left+width-340,top,local_label(转换(u8*,"左右切换桌面   M 移动窗口"),转换(u8*,"Left / Right   M Move window")));
+    }
+    i32 card_h=lower(116,h/3);
+    循环(u32 desk=0;desk<DESKS;desk++){
+        A3矩形 card=[left+i32(desk)*step,top-card_h-12,step-8,card_h];
+        如果(click){
+            如果(A3_命中(&card,pointer_x,pointer_y)){switch_desk(desk);返回;}
+            继续;
+        }
+        i32 edge=1;如果(desk==current_desk) edge=2;
+        A3_边框(&card,9,edge);
+        i32 x=card.x+8,y=card.y+34,cw=card.w-16,ch=card.h-42;
+        如果(ch>0) A3_填充(x,y,cw,ch,32);
+        循环(u32 j=0;j<WINDOW_END;j++){
+            设 a:App* = &apps[j];
+            如果(!a->opened || a->desk!=desk || a->minimized || ch<8) 继续;
+            设 r:A3矩形* = &windows[j];
+            i32 dx=x+r->x*cw/canvas_w,dy=y+(r->y-BAR)*ch/(canvas_h-BAR);
+            i32 dw=r->w*cw/canvas_w,dh=r->h*ch/(canvas_h-BAR);
+            A3_填充(dx,dy,dw,dh,0);A3_填充(dx,dy+dh-3,dw,3,u8(80+j%8));
+        }
+        如果(card.w>=112) A3_标签(x+4,card.y+5,local_label(转换(u8*,"桌面"),转换(u8*,"Desktop")));
+        decimal(x+cw-4,card.y+5,desk+1);
+    }
+    i32 n=upper(1,(h-card_h-74)/54);
+    u32 first=overview_row/u32(n)*u32(n);
+    如果(!click && task_total==0 && h>=182)
+        A3_标签(left+6,top-card_h-64,local_label(转换(u8*,"当前桌面没有窗口"),转换(u8*,"No windows here")));
+    循环(u32 k=first;k<task_total && k<first+u32(n);k++){
+        u32 id=task_order[k];
+        A3矩形 item=[left,top-card_h-72-i32(k-first)*54,width-34,48];
+        i32 right=item.x+item.w;
+        如果(item.y<outer.y) 跳出;
+        如果(click){
+            如果(!A3_命中(&item,pointer_x,pointer_y)) 继续;
+            overview_row=k;
+            如果(pointer_x>right-44) overview_key(KEY_CLOSE);
+            又如果(pointer_x>right-98) overview_key(109);
+            否则 overview_key(10);
+            返回;
+        }
+        如果(k==overview_row || (pointer_visible && A3_命中(&item,pointer_x,pointer_y))) A3_边框(&item,9,1);
+        icon(id,left+10,item.y+8,假);
+        如果(id>=CATALOG_END) A3_短名称(left+56,item.y+12,apps[id].name,width-200);
+        否则 A3_标签(left+56,item.y+12,apps[id].name);
+        如果(apps[id].minimized && width>=550) A3_标签(right-264,item.y+12,local_label(转换(u8*,"已最小化"),转换(u8*,"Minimized")));
+        A3_标签(right-86,item.y+12,转换(u8*,"->"));
+        A3_标签(right-28,item.y+12,转换(u8*,"x"));
+    }
+};

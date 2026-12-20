@@ -1,0 +1,72 @@
+// 0 为面板，16..79 为壁纸，80..87 为应用，240..255 为字形覆盖率。
+声明 theme_rgb(index:u32,style:u8)->u32 {
+    bool light=style==1 || style==3;
+    如果(style==4){
+        如果(index>=240) 返回 (index-240)*0x111111;
+        如果(index==0 || (index>=224 && index<232)) 返回 0;
+        如果(index>=16 && index<80) 返回 (index-16)*0x000101;
+        如果(index==88) 返回 0xe3efff;
+        如果(index==89) 返回 0xffde38;
+        如果(index==90) 返回 0x122d48;
+    }
+    如果(index>=1 && index<=8){
+        u32 soft[8]=[0x99c1f8,0xf7cb83,0x81d6cc,0xc6a5f5,0xf7a7bf,0x92c9ea,0x92d9ae,0xa8b4f5];
+        返回 soft[index-1];
+    }
+    如果((index>=9 && index<=15) || index==93){
+        u32 bright[8]=[0x5698f6,0xf29b1b,0x16aea4,0x9b71e3,0xeb6487,0x3098d2,0x41a573,0x6579d8];
+        如果(index==93) 返回 bright[7];
+        返回 bright[index-9];
+    }
+    如果(index>=232 && index<240){
+        u32 chips[8]=[0x184787,0xc9e5ff,0x6a3e9a,0x9cdeca,0x64caff,0x2068c4,0xd8adff,0x006e61];
+        返回 chips[index-232];
+    }
+    如果(index>=224 && index<=231){
+        u32 n=index-224;
+        如果(style==3) 返回 0xe2f1ed-n*0x050404;
+        如果(style==2) 返回 0x1c152b-n*0x020203;
+        如果(light) 返回 0xe8edf5-n*0x050504;
+        返回 0x131927-n*0x020203;
+    }
+    如果(style==2 || style==3){
+        如果(index==0 || index>=240){
+            u32 coverage=0;
+            如果(index>=240) coverage=index-240;
+            如果(light) 返回 0xf2faf7-coverage*0x0f0d0d;
+            返回 0x20192f+coverage*0x0e0e0d;
+        }
+        如果(index>=16 && index<80){
+            u32 level=index-16;
+            如果(light) 返回 0xe7faf4-level*0x020101;
+            如果(level<32) 返回 0x140e2d+level*0x020104;
+            返回 0x542ead+(level-32)*0x030201;
+        }
+        如果(index==88){如果(light) 返回 0xb8d6cf;返回 0x58476e;}
+        如果(index==89){如果(light) 返回 0x006e61;返回 0xd8adff;}
+        如果(index==90){如果(light) 返回 0xdcefe9;返回 0x36294a;}
+    }
+    如果(index>=240 || index==0){
+        u32 a=0;如果(index>=240) a=index-240;
+        如果(light) 返回 0xf6f8fc-a*0x0f0e0d;
+        返回 0x151c2b+a*0x0f0e0e;
+    }
+    如果(index>=16 && index<80){
+        u32 k=index-16;
+        如果(light) 返回 0xeef6ff-k*0x020100;
+        如果(k<32) 返回 0x09132c+k*0x010204;
+        返回 0x2953ac+(k-32)*0x000301;
+    }
+    如果(index>=80 && index<88){
+        u32 colors[8]=[0x397ce3,0xd58417,0x0e948c,0x8456ce,0xd85171,0x247bb0,0x33885a,0x495ebd];
+        返回 colors[index-80];
+    }
+    如果(index==88){如果(light) 返回 0xc3cee0;返回 0x39475f;}
+    如果(index==89){如果(light) 返回 0x2068c4;返回 0x64caff;}
+    如果(index==90){如果(light) 返回 0xe4ecfa;返回 0x202d44;}
+    如果(index==91) 返回 0xffffff;
+    如果(index==92) 返回 0x090d15;
+    如果(index==94) 返回 0xffde38;
+    如果(index>=96 && index<224) 返回 (index-96)*0x020202;
+    返回 0;
+};

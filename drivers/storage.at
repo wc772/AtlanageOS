@@ -1,0 +1,66 @@
+// 安装镜像的分区布局由 tools/release.py 生成。只在显式选择的设备上挂载。
+导入.文件("ahci.at");
+导入.文件("nvme.at");
+对齐(4096) u8 drive_dma[4096];
+声明 mm_read(base:usize,reg:usize)->u32 {返回 内存.易失读32(转换(p,base+reg));};
+声明 mm_write(base:usize,reg:usize,value:u32)->void {内存.易失写32(转换(p,base+reg),value);};
+声明 mm_wait(base:usize,reg:usize,mask:u32,want:u32)->bool {
+    u64 begin=clock_ticks();
+    假如((mm_read(base,reg)&mask)!=want){
+        如果(clock_ticks()-begin>storage_wait_ticks){
+            u32 last=mm_read(base,reg);
+            如果((last&mask)==want) 返回 真;
+            serial_value(转换(u8*,"DISK:WAIT_REG="),reg);
+            serial_value(转换(u8*,"DISK:WAIT_VALUE="),last);
+            返回 假;
+        }
+        不安全 {硬件.暂停();}
+    }
+    返回 真;
+};
+声明 storage_enable(slot:u32,fn:u32,base:usize,len:usize)->usize {
+    如果(base<0x10000000 || base%4096!=0 || base>0x000fffffffffd000) 返回 0;
+    // 固件可能把 BAR 放在 PML4[1]。为设备保留 PML4[0] 中的内核虚拟地址。
+    usize mapped=0x4000000000+usize(slot)*0x100000;
+    如果(len>0x100000 || base>0x000fffffffffffff-len) 返回 0;
+    循环(usize i=0;i<len;i+=PAGE_BYTES){
+        设 pte:u64* = page_slot(mapped+i,真);
+        如果(pte==空 || *pte!=0) 返回 0;
+        *pte=(base+i)|DEVICE_RW|1;
+    }
+    不安全 {
+        硬件.写CR3(kernel_cr3);
+        硬件.写端口32(0xcf8,0x80000004|(slot<<11)|(fn<<8));
+        硬件.写端口16(0xcfc,u16(硬件.读端口16(0xcfc)|0x406));
+    }
+    返回 mapped;
+};
+声明 controller_io(dev:BlockDevice*,op:u32,lba:u64,buf:u8*)->bool {
+    如果(op==BLK_WRITE) 内存.复制(drive_dma,buf,512);
+    bool ok=假;
+    如果(dev->interface==3) ok=sata_io(op,lba);
+    如果(dev->interface==4) ok=nvme_io(op,lba);
+    如果(!ok) 返回 storage_failure(dev,op,lba,转换(u8*,"DISK:CONTROLLER_IO\r\n"));
+    如果(op==BLK_READ) 内存.复制(buf,drive_dma,512);
+    返回 真;
+};
+声明 mount_partition(kind:usize)->bool {
+    设 dev:BlockDevice* = &data_disk;
+    如果(kind==2){
+        如果(!block_init(dev,6,data_queue,真)) 返回 假;
+    } 否则 {
+        如果(kind==3 && !sata_init(dev)) 返回 假;
+        如果(kind==4 && !nvme_init(dev)) 返回 假;
+        dev->interface=u32(kind);dev->online=真;dev->writable=真;
+    }
+    // 固定 36 MiB GPT：分区 1 为 ESP，分区 2 是指定类型 GUID 的 AOSFS2。
+    u8 s[512];
+    如果(dev->sectors!=73728 || !block_io(dev,BLK_READ,1,s) ||
+       内存.读64(s)!=0x5452415020494645 || 内存.读64(s+72)!=2 ||
+       内存.读32(s+84)!=128 || !block_io(dev,BLK_READ,2,s)) 返回 假;
+    如果(内存.读64(s+32)!=2048 || 内存.读64(s+40)!=34815 ||
+       内存.读64(s+128)!=0x4f53000241534f41 || 内存.读64(s+136)!=0x3246534f41544180 ||
+       内存.读64(s+160)!=34816 || 内存.读64(s+168)!=34816+LIVE_BYTES/512-1) 返回 假;
+    dev->start=34816;dev->sectors=LIVE_BYTES/512;
+    返回 真;
+};

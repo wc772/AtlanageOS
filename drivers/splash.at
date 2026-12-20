@@ -1,0 +1,20 @@
+导入.文件("mono.at");
+
+导入.文件("wordmark.at");
+
+声明 splash_init(fb:Framebuffer*)->void {
+    clear_display(fb);
+    u32 center=fb->width/2,mid=fb->height*43/100;
+    如果(fb->height<360) mid=fb->height/3;
+    循环(u32 y=0;y<84;y++){
+        循环(u32 x=0;x<264;x++){
+            u32 coverage=0;
+            循环(i32 sub=0;sub<16;sub++){
+                如果(logo_sample(i32(x)*4+sub%4,i32(y)*4+sub/4)) coverage++;
+            }
+            如果(coverage!=0) pixel(fb,center-132+x,mid-42+y,coverage*255/16);
+        }
+    }
+};
+
+导入.文件("motion.at");

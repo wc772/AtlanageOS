@@ -1,0 +1,305 @@
+// 稳定 ID 同时索引应用、图标和窗口。窗口栈仅保存当前可见的应用，自底向上。
+预处理.有 PC 0
+预处理.有 FILES 1
+预处理.有 TRASH 2
+预处理.有 TASKS 3
+预处理.有 SHELL 4
+预处理.有 NOTES 5
+预处理.有 WATCH 6
+预处理.有 APP_COUNT 7
+预处理.有 DESKTOP 7
+预处理.有 OPTIONS 12
+预处理.有 CALENDAR 13
+预处理.有 CALC 14
+预处理.有 WEB 15
+预处理.有 PACKAGE_BASE 16
+预处理.有 CATALOG_END 80
+预处理.有 NO_TILE 255
+预处理.有 WINDOW_END 87
+预处理.有 BAR 76
+预处理.有 EDIT 0
+预处理.有 PLAY 1
+预处理.有 RESET 2
+
+预处理.有 NOTICE_SAVED 1
+预处理.有 NOTICE_TRASH 2
+预处理.有 NOTICE_RESTORE 3
+预处理.有 NOTICE_SHOT 4
+预处理.有 NOTICE_FAILED 5
+预处理.有 NOTICE_INSTALL 6
+预处理.有 NOTICE_REMOVE 7
+预处理.有 NOTICE_THEME 8
+预处理.有 NOTICE_BROWSER 9
+预处理.有 NOTICE_MOVED 10
+预处理.有 NOTICE_TIMER 11
+预处理.有 REDUCE_MOTION 16
+预处理.有 QUIET 32
+预处理.有 BIG_POINTER 64
+预处理.有 DESKS 4
+预处理.有 TASK_VIEW_PANEL 1
+预处理.有 NEWS_PANEL 2
+预处理.有 CONTEXT_PANEL 3
+预处理.有 SAVE_PANEL 4
+预处理.有 LAYOUT_PANEL 5
+预处理.有 SNIP_PANEL 6
+预处理.有 CLIP_PANEL 7
+
+C结构 App {
+    name:u8*;
+    sort_name:u8*;
+    label_w:i32;
+    opened:bool;
+    minimized:bool;
+    desk:u32;
+    rank:u64;
+    tucked:bool;
+};
+App apps[87];
+// 搜索结果的前段为应用 ID，后段为 WINDOW_END + 当前可读目录中的槽号。
+u32 app_order[144];
+编译期断言(CATALOG_END+FS_SLOTS<=144);
+u8 app_labels[64][24],app_sort[64][24],app_tiles[64];
+u32 app_count=0,selection=0;
+A3矩形 windows[87];
+u32 layers[18];
+u32 current_desk=0;
+u64 top_rank=0;
+u32 depth=0,active=DESKTOP,focused=EDIT;
+A3控件 controls[3];
+A3输入框 note;
+u64 elapsed=0,started=0;
+bool ticking=假;
+bool pointer_visible=假,held=假,dragging=假,menu=假,tray=假,managing=假;
+i32 pointer_x=0,pointer_y=0,grab_x=0,grab_y=0,pressed=-1;
+SystemInfo machine;
+TerminalView terminal;
+FileList files;
+
+声明 register_app(id:u32,name:u8*,sort_name:u8*,width:i32,w:i32,h:i32)->void {
+    设 app:App* = &apps[id];
+    app->name=name;
+    app->sort_name=sort_name;
+    app->label_w=width;
+    w=lower(w,canvas_w-16);
+    h=lower(h,canvas_h-BAR-12);
+    i32 x=(canvas_w-w)/2+(i32(id)-2)*32;
+    i32 y=(canvas_h+BAR-h)/2+(i32(id)-2)*18;
+    A3_矩形(&windows[id],limit(x,8,canvas_w-w-8),limit(y,BAR+6,canvas_h-h-6),w,h);
+};
+
+// 拼音键由应用显式提供，多音字不依赖运行时猜测。相同键按稳定 ID 排序。
+声明 comes_before(a:u32,b:u32)->bool {
+    设 x:u8* = apps[a].sort_name;
+    设 y:u8* = apps[b].sort_name;
+    假如(*x!=0 && *x==*y){x++;y++;}
+    如果(*x==*y) 返回 a<b;
+    返回 *x<*y;
+};
+
+u8 launcher_query[21];
+u32 launcher_len=0;
+声明 matches_app(text:u8*)->bool {
+    假如(*text!=0){
+        u32 j=0;
+        假如(j<launcher_len && text[j]!=0){
+            u8 ch=text[j];
+            如果(ch>=65 && ch<=90) ch+=32;
+            如果(ch!=launcher_query[j]) 跳出;
+            j++;
+        }
+        如果(j==launcher_len) 返回 真;
+        text++;
+    }
+    返回 假;
+};
+
+声明 index_apps()->void {
+    app_count=0;
+    selection=0;
+    循环(u32 id=0;id<CATALOG_END;id++){
+        如果(!installed(id) || (id>=OPTIONS && id<=WEB && launcher_len==0)) 继续;
+        如果(launcher_len!=0 && !matches_app(apps[id].sort_name) && !matches_app(apps[id].name)) 继续;
+        u32 i=app_count++;
+        假如(i>0 && comes_before(id,app_order[i-1])){
+            app_order[i]=app_order[i-1];
+            i--;
+        }
+        app_order[i]=id;
+    }
+    如果(launcher_len==0) 返回;
+    循环(u32 slot=0;slot<FS_SLOTS;slot++){
+        设 f:FileInfo* = &files.items[slot];
+        如果(f->name[0]==0 || f->deleted!=0 || (f->flags&INSTALLED_FILE)!=0) 继续;
+        如果(matches_app(f->name)) app_order[app_count++]=WINDOW_END+slot;
+    }
+};
+声明 refresh_catalog()->void {
+    bool changed=假;
+    循环(u32 i=0;i<FS_SLOTS;i++){
+        设 f:FileInfo* = &files.items[i];
+        设 app:App* = &apps[PACKAGE_BASE+i];
+        如果((f->flags&INSTALLED_FILE)==0){
+            如果(app->name!=空){app->name=空;changed=真;}
+            app_tiles[i]=NO_TILE;
+            继续;
+        }
+        usize n=0;
+        假如(n<23 && f->name[n]!=0 && f->name[n]!=46){n++;}
+        如果(app->name==空 || app->label_w!=i32(n)*10) changed=真;
+        循环(usize j=0;j<n;j++){
+            u8 c=f->name[j];
+            如果(c!=app_labels[i][j]) changed=真;
+            app_labels[i][j]=c;
+            如果(c>=65 && c<=90) c+=32;
+            app_sort[i][j]=c;
+        }
+        app_labels[i][n]=0;app_sort[i][n]=0;
+        app->name=app_labels[i];app->sort_name=app_sort[i];app->label_w=i32(n)*10;
+        u8 tile=NO_TILE;
+        如果((f->flags&APP_TILE)!=0) tile=u8(f->flags>>18);
+        如果(tile!=NO_TILE && !available(tile,PACKAGE_BASE+i)) tile=first_space(PACKAGE_BASE+i);
+        app_tiles[i]=tile;
+    }
+    如果(changed){cancel_pick();index_apps();redraw();}
+};
+
+声明 invalidate(id:u32)->void {
+    如果(id==DESKTOP) 返回;
+    设 w:A3矩形* = &windows[id];
+    A3_刷新区域(w->x-12,w->y-36,w->w+24,w->h+46);
+};
+声明 redraw()->void {A3_刷新区域(0,0,canvas_w,canvas_h);};
+声明 visible(id:u32)->bool {
+    返回 id<WINDOW_END && apps[id].opened && apps[id].desk==current_desk && !apps[id].minimized;
+};
+
+声明 layout()->void {
+    设 a:A3矩形* = &windows[NOTES];
+    设 b:A3矩形* = &windows[WATCH];
+    A3_矩形(&controls[EDIT].box,a->x+24,a->y+36,a->w-48,a->h-106);
+    i32 cx=b->x+b->w/2,by=b->y+(b->h-52)/5-12;
+    A3_矩形(&controls[PLAY].box,cx-100,by,92,38);
+    A3_矩形(&controls[RESET].box,cx+8,by,92,38);
+};
+
+声明 local_app(id:u32,zh:u8*,en:u8*,width:i32)->void {
+    apps[id].name=local_label(zh,en);
+    如果(settings.english!=0){
+        width=0;
+        假如(en[width/10]!=0){width+=10;}
+    }
+    apps[id].label_w=width;
+};
+声明 apply_language()->void {
+    local_app(PC,转换(u8*,"我的电脑"),转换(u8*,"Computer"),80);
+    local_app(FILES,转换(u8*,"文件管理"),转换(u8*,"Files"),80);
+    local_app(TRASH,转换(u8*,"回收站"),转换(u8*,"Trash"),60);
+    local_app(TASKS,转换(u8*,"任务管理器"),转换(u8*,"Tasks"),100);
+    local_app(NOTES,转换(u8*,"便笺"),转换(u8*,"Notes"),40);
+    local_app(WATCH,转换(u8*,"秒表"),转换(u8*,"Stopwatch"),40);
+    local_app(OPTIONS,转换(u8*,"系统设置"),转换(u8*,"Settings"),80);
+    local_app(CALENDAR,转换(u8*,"日历"),转换(u8*,"Calendar"),40);
+    local_app(CALC,转换(u8*,"计算器"),转换(u8*,"Calculator"),60);
+    local_app(WEB,转换(u8*,"浏览器"),转换(u8*,"Browser"),60);
+};
+声明 arrange()->void {
+    register_app(PC,转换(u8*,"我的电脑"),转换(u8*,"wodediannao"),80,476,348);
+    register_app(FILES,转换(u8*,"文件管理"),转换(u8*,"wenjianguanli"),80,552,408);
+    register_app(TRASH,转换(u8*,"回收站"),转换(u8*,"huishouzhan"),60,524,376);
+    register_app(TASKS,转换(u8*,"任务管理器"),转换(u8*,"renwuguanliqi"),100,642,324);
+    register_app(SHELL,转换(u8*,"Ashell"),转换(u8*,"ashell"),60,698,422);
+    register_app(NOTES,转换(u8*,"便笺"),转换(u8*,"bianjian"),40,480,318);
+    register_app(WATCH,转换(u8*,"秒表"),转换(u8*,"miaobiao"),40,354,318);
+    register_app(OPTIONS,转换(u8*,"系统设置"),转换(u8*,"xitongshezhi"),80,650,484);
+    register_app(CALENDAR,转换(u8*,"日历"),转换(u8*,"rili"),40,456,428);
+    register_app(CALC,转换(u8*,"计算器"),转换(u8*,"jisuanqi"),60,520,450);
+    register_app(WEB,转换(u8*,"浏览器"),转换(u8*,"liulanqi"),60,762,508);
+    循环(u32 i=OPTIONS;i<=WEB;i++){
+        设 box:A3矩形* = &windows[i];
+        box->x=(canvas_w-box->w)/2;
+        box->y=(canvas_h+BAR-box->h)/2;
+    }
+    apply_language();
+    load_preferences();
+    index_apps();
+    如果(canvas_w>=890 && canvas_h>=420){
+        windows[NOTES].x=canvas_w/2-429;
+        windows[WATCH].x=canvas_w/2+75;
+        windows[NOTES].y=canvas_h/2-147;
+        windows[WATCH].y=canvas_h/2-147;
+    }
+    controls[EDIT].window=NOTES;
+    controls[PLAY].window=WATCH;
+    controls[RESET].window=WATCH;
+    pointer_x=canvas_w/2;
+    pointer_y=canvas_h/2;
+    layout();
+};
+
+声明 focus_control(id:u32)->void {
+    focused=id;
+    A3_设置焦点(controls,3,id);
+    invalidate(active);
+};
+
+声明 detach(id:u32)->void {
+    循环(u32 i=0;i<depth;i++){
+        如果(layers[i]!=id) 继续;
+        depth--;
+        假如(i<depth){layers[i]=layers[i+1];i++;}
+        返回;
+    }
+};
+
+声明 refocus()->void {
+    active=DESKTOP;
+    如果(depth!=0) active=layers[depth-1];
+    如果(active==NOTES) focus_control(EDIT);
+    又如果(active==WATCH) focus_control(PLAY);
+    否则 focus_control(3);
+    A3_刷新区域(0,0,canvas_w,BAR);
+};
+
+声明 launch(id:u32)->void {
+    id=panel_for(id);
+    如果(id>=PACKAGE_BASE && installed(id)){
+        menu=假;tray=假;redraw();
+        launch_file(&files.items[id-PACKAGE_BASE],假,1);返回;
+    }
+    如果(id>=WINDOW_END || (id<CATALOG_END && !installed(id))) 返回;
+    bool opening=!apps[id].opened || apps[id].minimized;
+    如果(apps[id].opened && apps[id].desk!=current_desk) switch_desk(apps[id].desk);
+    如果(id!=active) clear_ime();
+    apps[id].desk=current_desk;
+    apps[id].rank=++top_rank;
+    apps[id].tucked=假;
+    如果(id==FILES || id==TRASH) file_message=空;
+    如果(menu || tray){menu=假;tray=假;redraw();}
+    invalidate(active);
+    detach(id);
+    layers[depth++]=id;
+    apps[id].opened=真;
+    apps[id].minimized=假;
+    refocus();
+    refresh_app(id);
+    如果(opening) animate_window(id,1);
+};
+
+声明 hide_window(id:u32,close:bool)->void {
+    如果(!visible(id)) 返回;
+    如果(close && id==FILES && ask_discard(真)) 返回;
+    如果(id==active) clear_ime();
+    animate_window(id,2);
+    如果(close && id>=CATALOG_END) request(SYS_ACTION,panels[id-CATALOG_END].token,0);
+    invalidate(id);
+    detach(id);
+    apps[id].opened=!close;
+    apps[id].minimized=!close;
+    如果(close && id==WATCH){elapsed=0;ticking=假;}
+    如果(close && id==FILES) file_mode=0;
+    如果(close && id==TRASH) erase_op=0;
+    如果(close && id==PC) managing=假;
+    如果(close && id==OPTIONS) confirm_power=0;
+    refocus();
+    如果(active==FILES || active==TRASH || active==PC) read_directory();
+};

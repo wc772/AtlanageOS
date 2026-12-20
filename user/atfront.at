@@ -1,0 +1,255 @@
+// 保存所有模块的源码，标识符和字面量均用偏移引用。先收集签名，再编译函数体。
+C结构 Unit { name:u8[64]; start:usize; end:usize; loaded:bool; };
+C结构 Binding { name:usize; kind:u32; count:u32; slot:u32; };
+C结构 RecordType { name:usize; size:u32; fields:u32; member:Binding[16]; };
+C结构 Procedure {
+    name:usize; begin:usize; end:usize; entry:usize;
+    result:u32; argc:u32; args:Binding[12];
+};
+Unit units[16];
+RecordType records[32];
+Procedure functions[64];
+Binding locals[192];
+TextFile source;
+u8 code[262145];
+usize pos=0,end=0,total=0,modules=0,main_start=0,main_end=0;
+u32 types=0,procs=0,symbols=0,slots=0,scope=0,return_type=0;
+bool builder_import=假;
+
+不返回 声明 diagnose(msg:u8*)->void {
+    usize line=1,base=0;
+    循环(usize j=0;j<modules;j++){
+        如果(pos>=units[j].start && pos<=units[j].end){
+            base=units[j].start;
+            如果(j!=0){print_text(units[j].name);print_text(转换(u8*,": "));}
+            跳出;
+        }
+    }
+    循环(usize i=base;i<pos && i<total;i++){如果(code[i]==10) line++;}
+    print_text(转换(u8*,"At line "));print_int(i64(line));
+    print_text(转换(u8*,": "));print_text(msg);print_text(转换(u8*,"\n"));
+    terminate(1);
+};
+声明 here()->u8 {
+    如果(pos>=end) 返回 0;
+    返回 code[pos];
+};
+声明 spaces()->void {
+    假如(pos<end){
+        如果(here()==47 && pos+1<end && code[pos+1]==47){
+            假如(pos<end && here()!=10){pos++;}
+        } 又如果(here()==32 || here()==9 || here()==10 || here()==13) pos++;
+        否则 跳出;
+    }
+};
+声明 letter(c:u8)->bool {
+    返回 (c>=65 && c<=90) || (c>=97 && c<=122) || c>=128 || c==95;
+};
+声明 part(c:u8)->bool {返回 letter(c) || (c>=48 && c<=57);};
+声明 take(word:u8*)->bool {
+    spaces();
+    usize i=0;
+    假如(word[i]!=0){
+        如果(pos+i>=end || word[i]!=code[pos+i]) 返回 假;
+        i++;
+    }
+    如果(i!=0 && part(word[i-1]) && pos+i<end && part(code[pos+i])) 返回 假;
+    pos+=i;
+    返回 真;
+};
+声明 need(c:u8)->void {
+    spaces();
+    如果(here()!=c) diagnose(转换(u8*,"Unexpected token"));
+    pos++;
+};
+声明 ident()->usize {
+    spaces();
+    usize start=pos;
+    如果(!letter(here())) diagnose(转换(u8*,"Invalid identifier"));
+    假如(part(here())){pos++;}
+    如果(pos-start>63) diagnose(转换(u8*,"Identifier too long"));
+    返回 start;
+};
+声明 same(a:usize,b:usize)->bool {
+    假如(a<total && part(code[a])){
+        如果(b>=total || code[a]!=code[b]) 返回 假;
+        a++;b++;
+    }
+    返回 b==total || !part(code[b]);
+};
+声明 number_literal()->u64 {
+    u64 n=0,radix=10;
+    如果(here()==48 && pos+1<end && code[pos+1]==120){radix=16;pos+=2;}
+    usize begin=pos;
+    假如(pos<end){
+        u8 c=here();
+        u64 d=99;
+        如果(c>=48 && c<=57) d=c-48;
+        又如果(c>=65 && c<=70) d=c-55;
+        又如果(c>=97 && c<=102) d=c-87;
+        如果(d>=radix) 跳出;
+        如果(n>(0xffffffffffffffff-d)/radix) diagnose(转换(u8*,"Integer overflow"));
+        n=n*radix+d;pos++;
+    }
+    如果(begin==pos) diagnose(转换(u8*,"Expected a number"));
+    返回 n;
+};
+声明 read_type()->u32 {
+    如果(take(转换(u8*,"整数")) || take(转换(u8*,"i32"))) 返回 32;
+    如果(take(转换(u8*,"bool"))) 返回 AT_BOOL;
+    如果(take(转换(u8*,"i8"))) 返回 8;
+    如果(take(转换(u8*,"i16"))) 返回 16;
+    如果(take(转换(u8*,"i64")) || take(转换(u8*,"isize"))) 返回 64;
+    如果(take(转换(u8*,"u8"))) 返回 136;
+    如果(take(转换(u8*,"u16"))) 返回 144;
+    如果(take(转换(u8*,"u32"))) 返回 160;
+    如果(take(转换(u8*,"u64")) || take(转换(u8*,"usize"))) 返回 AT_U64;
+    如果(letter(here())){
+        usize name=ident();
+        循环(u32 i=0;i<types;i++){如果(same(name,records[i].name)) 返回 256+i;}
+        pos=name;
+    }
+    返回 0;
+};
+声明 width(kind:u32)->u32 {
+    如果(kind>=256) 返回 records[kind-256].size;
+    返回 1;
+};
+声明 array_length()->u32 {
+    spaces();
+    如果(here()!=91) 返回 0;
+    pos++;spaces();
+    u64 n=number_literal();need(93);
+    如果(n==0 || n>LOCAL_SLOTS) diagnose(转换(u8*,"Invalid array length"));
+    返回 u32(n);
+};
+声明 parse_record()->void {
+    如果(types>=32 || read_type()!=0) diagnose(转换(u8*,"Duplicate or excess type"));
+    设 rec:RecordType* = &records[types];
+    rec->name=ident();
+    need(123);spaces();
+    假如(here()!=125){
+        如果(rec->fields>=16) diagnose(转换(u8*,"Too many fields"));
+        设 f:Binding* = &rec->member[rec->fields];
+        f->name=ident();need(58);
+        循环(u32 j=0;j<rec->fields;j++){
+            如果(same(f->name,rec->member[j].name)) diagnose(转换(u8*,"Duplicate field"));
+        }
+        f->kind=read_type();
+        如果(f->kind==0) diagnose(转换(u8*,"Unknown field type"));
+        f->count=array_length();need(59);
+        f->slot=rec->size;
+        u32 n=f->count;如果(n==0) n=1;
+        rec->size+=n*width(f->kind);
+        如果(rec->size>LOCAL_SLOTS) diagnose(转换(u8*,"Record too large"));
+        rec->fields++;spaces();
+    }
+    如果(rec->size==0) diagnose(转换(u8*,"Empty record"));
+    pos++;types++;need(59);
+};
+声明 skip_body()->void {
+    u32 level=1;
+    假如(pos<end){
+        spaces();
+        如果(pos==end) 跳出;
+        u8 c=code[pos++];
+        如果(c==34){
+            假如(pos<end && here()!=34){
+                如果(here()==92 && pos+1<end) pos++;
+                pos++;
+            }
+            need(34);
+        } 又如果(c==123) level++;
+        又如果(c==125){
+            level--;
+            如果(level==0) 返回;
+        }
+    }
+    diagnose(转换(u8*,"Unclosed function"));
+};
+声明 signature()->void {
+    如果(procs>=64) diagnose(转换(u8*,"Too many functions"));
+    设 fn:Procedure* = &functions[procs];
+    fn->name=ident();
+    循环(u32 i=0;i<procs;i++){
+        如果(same(fn->name,functions[i].name)) diagnose(转换(u8*,"Duplicate function"));
+    }
+    need(40);spaces();
+    如果(here()!=41){
+        若 {
+            如果(fn->argc>=12) diagnose(转换(u8*,"Too many parameters"));
+            设 a:Binding* = &fn->args[fn->argc];
+            a->name=ident();need(58);
+            a->kind=read_type();
+            如果(a->kind==0 || a->kind>=256) diagnose(转换(u8*,"Expected scalar parameter"));
+            循环(u32 k=0;k<fn->argc;k++){
+                如果(same(fn->args[k].name,a->name)) diagnose(转换(u8*,"Duplicate parameter"));
+            }
+            a->slot=fn->argc;fn->argc++;spaces();
+            如果(here()!=44) 跳出;
+            pos++;
+        } 假如(真);
+    }
+    need(41);need(45);need(62);
+    如果(!take(转换(u8*,"void"))){
+        fn->result=read_type();
+        如果(fn->result==0 || fn->result>=256) diagnose(转换(u8*,"Expected scalar result"));
+    }
+    need(123);fn->begin=pos;skip_body();fn->end=pos-1;
+    procs++;
+    spaces();如果(here()==59) pos++;
+};
+声明 import_unit(parent:usize)->void {
+    need(40);need(34);
+    usize start=pos;
+    假如(pos<end && here()!=34){
+        如果(here()==0) diagnose(转换(u8*,"Invalid module name"));
+        pos++;
+    }
+    usize n=pos-start,prefix=0;
+    设 base:u8* = units[parent].name;
+    循环(usize i=0;base[i]!=0;i++){如果(base[i]==47) prefix=i+1;}
+    如果(n<=3 || prefix+n>=NAME_BYTES || code[pos-3]!=46 ||
+       code[pos-2]!=97 || code[pos-1]!=116) diagnose(转换(u8*,"Expected .at module"));
+    need(34);need(41);need(59);
+    如果(n==10 && 内存.读64(code+start)==0x2e7265646c697562){
+        builder_import=真;返回;
+    }
+    内存.清零(source.name,NAME_BYTES);
+    内存.复制(source.name,base,prefix);
+    内存.复制(source.name+prefix,code+start,n);
+    usize resume=pos,limit=end;
+    collect_unit();
+    pos=resume;end=limit;
+};
+声明 collect_unit()->void {
+    循环(usize k=0;k<modules;k++){
+        usize j=0;
+        假如(source.name[j]!=0 && units[k].name[j]==source.name[j]){j++;}
+        如果(source.name[j]!=0 || units[k].name[j]!=0) 继续;
+        如果(!units[k].loaded) diagnose(转换(u8*,"Cyclic import"));
+        返回;
+    }
+    如果(modules>=16) diagnose(转换(u8*,"Too many modules"));
+    usize size=request(SYS_READ,usize(&source),0);
+    如果(size>TEXT_BYTES) diagnose(转换(u8*,"Cannot read source"));
+    usize unit=modules++;
+    内存.复制(units[unit].name,source.name,NAME_BYTES);
+    pos=total;end=pos+size;total=end;
+    units[unit].start=pos;units[unit].end=end;
+    内存.复制(code+pos,source.text,size);
+    如果(size>=3 && code[pos]==239 && code[pos+1]==187 && code[pos+2]==191) pos+=3;
+    假如(pos<end){
+        如果(take(转换(u8*,"导入.文件"))) import_unit(unit);
+        又如果(take(转换(u8*,"C结构"))) parse_record();
+        又如果(take(转换(u8*,"声明"))) signature();
+        又如果(unit==0 && take(转换(u8*,"开始"))){
+            如果(main_start!=0) diagnose(转换(u8*,"Duplicate entry"));
+            need(40);need(41);need(123);main_start=pos;skip_body();main_end=pos-1;
+            spaces();如果(here()==59) pos++;
+        } 又如果(pos==end) 跳出;
+        又如果(unit==0 && main_start==0){main_start=pos;main_end=end;跳出;}
+        否则 diagnose(转换(u8*,"Expected declaration"));
+    }
+    units[unit].loaded=真;
+};

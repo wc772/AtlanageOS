@@ -1,0 +1,19 @@
+导入.文件("../runtime/panel.at");
+入口 不返回 声明 counter_main()->void {
+    u32 n=0;
+    假如(真){
+        A3_开始面板();
+        A3_面板项(32,168,296,转换(u8*,"Counter  000"),0);
+        panel.items[0].label[9]=u8(48+n/100);
+        panel.items[0].label[10]=u8(48+n/10%10);
+        panel.items[0].label[11]=u8(48+n%10);
+        u32 inc=A3_面板项(32,90,132,转换(u8*,"Add one"),1);
+        u32 reset=A3_面板项(188,90,132,转换(u8*,"Reset"),1);
+        A3_面板项(32,30,288,转换(u8*,"Done"),1);
+        A3_提交面板();
+        u64 action=A3_等待按钮();
+        如果(action==inc) n=(n+1)%1000;
+        又如果(action==reset) n=0;
+        否则 terminate(0);
+    }
+};

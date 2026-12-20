@@ -1,0 +1,273 @@
+声明 action(x:i32,y:i32,w:i32,text:u8*,width:i32,click:bool)->bool {
+    A3控件 button;
+    A3_矩形(&button.box,x,y,w,34);
+    如果(click) 返回 A3_命中(&button.box,pointer_x,pointer_y);
+    如果(settings.english!=0 && text[0]<128){
+        width=0;
+        假如(text[width/10]!=0){width+=10;}
+    }
+    A3_按钮(&button,text,width,假);
+    返回 假;
+};
+
+声明 decimal(x:i32,y:i32,n:u64)->void {
+    若 {
+        x-=10;
+        A3_字符(x,y+2,u8(48+n%10));
+        n=n/10;
+    } 假如(n!=0);
+};
+
+声明 uptime(x:i32,y:i32,secs:u64)->void {
+    循环(i32 i=2;i>=0;i--){
+        u32 part=u32(secs%60);
+        如果(i==0) part=u32(secs%100);
+        A3_字符(x+i*30,y+2,u8(48+part/10));
+        A3_字符(x+i*30+10,y+2,u8(48+part%10));
+        如果(i!=2) A3_字符(x+i*30+20,y+2,58);
+        secs=secs/60;
+    }
+};
+
+声明 refresh_app(id:u32)->void {
+    如果(id==PC || id==FILES || id==TRASH) read_directory();
+    如果(id==PC || id==TASKS){
+        如果(request(SYS_SYSTEM,usize(&machine),0)!=0) terminate(22);
+    }
+    如果(id==SHELL && request(SYS_CONSOLE,usize(&terminal),1)!=0) terminate(23);
+};
+
+声明 task_state(state:u32)->u8* {
+    如果(state==SLEEPING) 返回 local_label(转换(u8*,"休眠"),转换(u8*,"Asleep"));
+    如果(state==WAIT_MESSAGE) 返回 local_label(转换(u8*,"等待消息"),转换(u8*,"Message"));
+    如果(state==WAIT_KEY || state==WAIT_FRAME) 返回 local_label(转换(u8*,"等待输入"),转换(u8*,"Input"));
+    如果(state==WAIT_CONSOLE) 返回 local_label(转换(u8*,"等待终端"),转换(u8*,"Terminal"));
+    如果(state==WAIT_CHILD || state==WAIT_JOIN) 返回 local_label(转换(u8*,"等待退出"),转换(u8*,"Joining"));
+    返回 local_label(转换(u8*,"就绪"),转换(u8*,"Ready"));
+};
+
+u64 last_stat=0,prev_slices=0;
+u32 samples_taken=0;
+u64 schedule_samples[48];
+声明 task_meter(w:A3矩形*,bottom:i32)->void {
+    u64 sum=0;
+    循环(u32 i=0;i<TASK_COUNT;i++){sum+=machine.items[i].slices;}
+    如果(machine.ticks/100>last_stat){
+        u64 delta=0;
+        如果(sum>=prev_slices && last_stat!=0) delta=(sum-prev_slices)/(machine.ticks/100-last_stat);
+        schedule_samples[samples_taken%48]=delta;samples_taken++;
+        last_stat=machine.ticks/100;prev_slices=sum;
+    }
+    如果(bottom<w->y+90 || w->w<440) 返回;
+    i32 x=w->x+18,y=w->y+14;
+    A3矩形 chart=[x,y,w->w-36,70];
+    A3_边框(&chart,9,1);
+    A3_标签(x+12,y+36,local_label(转换(u8*,"每秒调度"),转换(u8*,"Slices/sec")));
+    decimal(x+112,y+10,schedule_samples[(samples_taken+47)%48]);
+    u64 peak=1;
+    循环(i=0;i<48;i++){如果(schedule_samples[i]>peak) peak=schedule_samples[i];}
+    i32 step=(chart.w-150)/48;
+    循环(i=0;i<48;i++){
+        i32 h=1+i32(47*schedule_samples[(samples_taken+i)%48]/peak);
+        A3_填充(x+chart.w-12-(48-i32(i))*step,y+10,step-2,h,89);
+    }
+};
+声明 draw_tasks()->void {
+    设 w:A3矩形* = &windows[TASKS];
+    i32 x=w->x+20,y=w->y+w->h-86;
+    bool wide=w->w>=624;
+    i32 rows=0;
+    循环(u32 k=0;k<TASK_COUNT;k++){
+        设 row:TaskInfo* = &machine.items[k];
+        如果(row->pid!=0 && row->state!=EXITED && row->state!=FAULTED) rows++;
+    }
+    i32 step=limit((w->h-94)/upper(1,rows),20,40);
+    A3_标签(x,y,转换(u8*,"PID"));
+    A3_标签(x+52,y,local_label(转换(u8*,"进程"),转换(u8*,"Process")));
+    A3_标签(x+194,y,local_label(转换(u8*,"状态"),转换(u8*,"State")));
+    如果(wide){
+        A3_标签(x+294,y,local_label(转换(u8*,"内存 KiB"),转换(u8*,"RAM KiB")));
+        A3_标签(x+412,y,local_label(转换(u8*,"调度"),转换(u8*,"Slices")));
+        A3_标签(x+526,y,local_label(转换(u8*,"已接收"),转换(u8*,"Received")));
+    }
+    循环(u32 i=0;i<TASK_COUNT;i++){
+        设 t:TaskInfo* = &machine.items[i];
+        如果(t->pid==0 || t->state==EXITED || t->state==FAULTED) 继续;
+        y-=step;
+        如果(y<w->y+2) 跳出;
+        decimal(x+20,y,t->pid);
+        A3_短名称(x+52,y,t->name,140);
+        如果(t->pid==WINDOW_PID) A3_标签(x+194,y,local_label(转换(u8*,"运行中"),转换(u8*,"Running")));
+        否则 A3_标签(x+194,y,task_state(t->state));
+        如果(wide){
+            decimal(x+368,y,t->pages*4);
+            decimal(x+456,y,t->slices);
+            decimal(x+584,y,t->received);
+        }
+        如果(t->pid>SERVICE_COUNT) A3_字符(w->x+w->w-26,y+2,120);
+    }
+    task_meter(w,y);
+};
+
+声明 task_click()->void {
+    设 w:A3矩形* = &windows[TASKS];
+    i32 rows=0;
+    循环(u32 i=0;i<TASK_COUNT;i++){
+        设 row:TaskInfo* = &machine.items[i];
+        如果(row->pid!=0 && row->state!=EXITED && row->state!=FAULTED) rows++;
+    }
+    i32 y=w->y+w->h-86,step=limit((w->h-94)/upper(1,rows),20,40);
+    循环(i=0;i<TASK_COUNT;i++){
+        设 row:TaskInfo* = &machine.items[i];
+        如果(row->pid==0 || row->state==EXITED || row->state==FAULTED) 继续;
+        y-=step;
+        如果(row->pid>SERVICE_COUNT && pointer_x>=w->x+w->w-38 && pointer_y>=y && pointer_y<y+20){
+            request(SYS_STOP,row->pid,0);refresh_app(TASKS);invalidate(TASKS);返回;
+        }
+    }
+};
+
+声明 pc_actions(click:bool)->void {
+    设 w:A3矩形* = &windows[PC];
+    i32 x=w->x+16,y=w->y+16;
+    如果(managing){
+        // 控制随系统提供的可选组件，已启动（包括已最小化）的应用须先关闭。
+        bool compact=w->h<206;
+        循环(u32 id=NOTES;id<=WATCH;id++){
+            i32 line=w->y+w->h-112-i32(id-NOTES)*54;
+            i32 right=w->x+w->w-120;
+            如果(compact){line=w->y+w->h-94-i32(id-NOTES)*42;right=x+80;}
+            如果(!click){
+                如果(!compact) icon(id,x+2,line+1,假);
+                i32 label=x+48;
+                如果(compact) label=x;
+                A3_标签(label,line+5,apps[id].name);
+            }
+            如果(apps[id].opened){
+                如果(!click) A3_标签(right+4,line+5,local_label(转换(u8*,"请先关闭"),转换(u8*,"Close first")));
+            } 否则 {
+                设 text:u8* = local_label(转换(u8*,"安装"),转换(u8*,"Install"));
+                如果(installed(id)) text=local_label(转换(u8*,"卸载"),转换(u8*,"Remove"));
+                如果(action(right,line,88,text,40,click)){change_install(id);返回;}
+            }
+        }
+        如果(w->h>=300){
+            i32 line=w->y+w->h-220;
+            设 installed_app:FileInfo* = 空;
+            循环(usize i=0;i<FS_SLOTS;i++){
+                设 item:FileInfo* = &files.items[i];
+                如果((item->flags&INSTALLED_FILE)!=0 && 内存.读64(item->name)==0x73752e6f6c6c6568 &&
+                   item->name[8]==101 && item->name[9]==114 && item->name[10]==0) installed_app=item;
+            }
+            如果(!click) A3_标签(x+48,line+5,转换(u8*,"Hello"));
+            设 label:u8* = local_label(转换(u8*,"安装"),转换(u8*,"Install"));
+            如果(installed_app!=空){
+                label=local_label(转换(u8*,"卸载"),转换(u8*,"Remove"));
+                如果(action(w->x+w->w-220,line,88,local_label(转换(u8*,"运行"),转换(u8*,"Run")),40,click)){
+                    launch_file(installed_app,假,1);返回;
+                }
+            }
+            如果(action(w->x+w->w-120,line,88,label,40,click)){
+                FileOperation package;
+                usize op=OP_INSTALL;
+                如果(installed_app==空) 内存.复制(package.src,转换(u8*,"hello.aop"),10);
+                否则 {op=OP_UNINSTALL;内存.复制(package.src,installed_app->name,NAME_BYTES);}
+                package_failed=request(SYS_FILE_OP,usize(&package),op)!=0;
+                read_directory();返回;
+            }
+            如果(!click && package_failed) A3_标签(x+90,y+4,local_label(转换(u8*,"安装或卸载失败"),转换(u8*,"App action failed")));
+        }
+        如果(compact) x=w->x+w->w-96;
+        如果(action(x,y,78,local_label(转换(u8*,"返回"),转换(u8*,"Back")),40,click)){managing=假;invalidate(PC);}
+        返回;
+    }
+    如果(action(x,y,96,local_label(转换(u8*,"文件管理"),转换(u8*,"Files")),80,click)) launch(FILES);
+    又如果(action(x+104,y,76,local_label(转换(u8*,"回收站"),转换(u8*,"Trash")),60,click)) launch(TRASH);
+    又如果(w->w>=416 && action(x+188,y,88,local_label(转换(u8*,"设置"),转换(u8*,"Settings")),40,click)) open_tools();
+    又如果(w->w>=476 && action(x+284,y,72,local_label(转换(u8*,"浏览器"),转换(u8*,"Web")),60,click)){launch(WEB);}
+    又如果(action(w->x+w->w-112,y,96,local_label(转换(u8*,"应用管理"),转换(u8*,"Apps")),80,click)){
+        managing=真;
+        invalidate(PC);
+    }
+};
+
+声明 draw_pc()->void {
+    如果(managing){pc_actions(假);返回;}
+    设 w:A3矩形* = &windows[PC];
+    i32 x=w->x+22,y=w->y+w->h-94,right=w->x+w->w-22;
+    A3_标签(x,y,local_label(转换(u8*,"空闲文件槽"),转换(u8*,"Free slots")));
+    decimal(right-50,y,disk.slots-disk.used);
+    A3_标签(right-50,y,转换(u8*," / 64"));
+    如果(w->h>=208){
+        A3_标签(x,y-38,local_label(转换(u8*,"空闲内存"),转换(u8*,"Free memory")));
+        decimal(right-40,y-38,machine.free_pages/256);
+        A3_标签(right-40,y-38,转换(u8*," MiB"));
+    }
+    如果(w->h>=278){
+        A3_标签(x,y-76,local_label(转换(u8*,"分辨率"),转换(u8*,"Resolution")));
+        decimal(right-64,y-76,machine.width);
+        A3_标签(right-56,y-76,转换(u8*,"x"));
+        decimal(right,y-76,machine.height);
+        A3_标签(x,y-114,local_label(转换(u8*,"运行时间"),转换(u8*,"Uptime")));
+        uptime(right-80,y-114,machine.ticks/100);
+    }
+    如果(w->h>=328){
+        A3_标签(x,y-152,local_label(转换(u8*,"数据盘已用"),转换(u8*,"Used space")));
+        decimal(right-116,y-152,(disk.bytes+1023)/1024);
+        A3_标签(right-116,y-152,转换(u8*," / 8192 KiB"));
+        A3_填充(x,y-166,right-x,6,88);
+        A3_填充(x,y-166,i32(u64(right-x)*disk.bytes/8388608),6,89);
+    }
+    pc_actions(假);
+};
+
+声明 terminal_key(key:u64)->void {
+    如果((key<KEY_LEFT || key>KEY_DOWN) && key!=9 && key!=8 && key!=10 && (key<32 || key>126)) 返回;
+    如果(request(SYS_TYPE,key,0)!=0) 返回;
+    refresh_app(SHELL);
+    invalidate(SHELL);
+    如果(key==10) read_directory();
+};
+
+声明 terminal_end(line:u16*,start:i32,n:i32,cols:i32)->i32 {
+    i32 end=lower(n,start+cols);
+    如果(end<n && line[end]==WIDE_TAIL) end--;
+    返回 end;
+};
+
+// 短会话从标题栏下方开始，超出窗口后向上滚动，提示符始终可见。
+声明 draw_terminal()->void {
+    设 w:A3矩形* = &windows[SHELL];
+    i32 cols=(w->w-40)/10,top=w->y+w->h-66;
+    i32 lengths[64];
+    i32 total=0;
+    循环(i32 i=0;i<=i32(terminal.row);i++){
+        假如(lengths[i]<120 && terminal.lines[i][lengths[i]]!=0){lengths[i]++;}
+        i32 start=0;
+        若 {
+            start=terminal_end(terminal.lines[i],start,lengths[i],cols);
+            total++;
+        } 假如(start<lengths[i]);
+    }
+    i32 y=upper(w->y+16,top-total*26)+(total-1)*26;
+    循环(i32 row=0;row<=i32(terminal.row);row++){
+        设 line:u16* = terminal.lines[row];
+        i32 n=lengths[row],start=0;
+        若 {
+            i32 end=terminal_end(line,start,n,cols);
+            如果(y+22<=top){
+                循环(i32 j=start;j<end;j++){
+                    i32 px=w->x+18+(j-start)*10;
+                    如果(line[j]<128) A3_字符(px,y,u8(line[j]));
+                    又如果(line[j]!=WIDE_TAIL) A3_宽字符(px,y-2,line[j]);
+                }
+            }
+            i32 cursor=i32(terminal.column&65535);
+            如果(active==SHELL && u32(row)==(terminal.column>>16) && y+22<=top &&
+               cursor>=start && (cursor<end || (cursor==end && end==n)))
+                A3_填充(w->x+18+(cursor-start)*10,y,2,19,89);
+            y-=26;
+            start=end;
+        } 假如(start<n);
+    }
+};

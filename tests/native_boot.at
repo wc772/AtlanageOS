@@ -1,0 +1,58 @@
+// QEMU/OVMF test fixture. The kernel test object is linked into this image.
+调用约定(efiapi) 函数指针 MemoryMap(usize*,p,usize*,usize*,u32*)->u64;
+调用约定(efiapi) 函数指针 ExitBoot(p,usize)->u64;
+C结构 BootServices {
+    prefix:u8[56];
+    get_map:MemoryMap;
+    unused:u8[168];
+    exit_boot:ExitBoot;
+};
+C结构 SystemTable {
+    prefix:u8[96];
+    boot:BootServices*;
+};
+编译期断言(布局.偏移(SystemTable,boot)==96);
+编译期断言(布局.偏移(BootServices,exit_boot)==232);
+对齐(16) u8 map_buffer[262144];
+外部("kernel_main") 声明 kernel_main(map:p,size:usize,stride:usize)->void;
+
+声明 put_string(text:u8*)->void {
+    假如(*text!=0){
+        不安全 {
+            假如((硬件.读端口8(0x3fd)&32)==0){ 硬件.暂停(); }
+            硬件.写端口8(0x3f8,*text);
+        }
+        text++;
+    }
+};
+
+入口 调用约定(efiapi) 声明 efi_main(image:p,table:SystemTable*)->u64 {
+    不安全 {
+        硬件.写端口8(0x3f9,0);
+        硬件.写端口8(0x3fb,0x80);
+        硬件.写端口8(0x3f8,1);
+        硬件.写端口8(0x3f9,0);
+        硬件.写端口8(0x3fb,3);
+        硬件.写端口8(0x3fa,7);
+        硬件.写端口8(0x3fc,3);
+    }
+    put_string(转换(u8*,"AOS:EFI_ENTRY\r\n"));
+    设 boot:BootServices*=table->boot;
+    usize size=0,key=0,stride=0;
+    u32 version=0;
+    u64 status=0;
+    循环(u32 attempt=0;attempt<3;attempt++){
+        size=262144;
+        status=boot->get_map(&size,map_buffer,&key,&stride,&version);
+        如果(status!=0) 跳出;
+        status=boot->exit_boot(image,key);
+        如果(status==0){
+            kernel_main(map_buffer,size,stride);
+            调试.故障(1);
+        }
+        如果(status!=0x8000000000000002) 跳出;
+    }
+    put_string(转换(u8*,"AOS:BOOT_FAILED\r\n"));
+    不安全 { 硬件.写端口32(0xf4,17); }
+    返回 status;
+};

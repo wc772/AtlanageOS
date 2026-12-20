@@ -1,0 +1,209 @@
+导入.文件("../../runtime/theme.at");
+// 单帧 PGM  或多个等大 PGM 串联的灰度影片；文件数据不会作为文字解释。
+预处理.有 MEDIA_MODE 3
+u8 media_bytes[131072];
+FileStream media;
+u32 picture_w=0,picture_h=0,frame_count=0,frame_index=0,frame_stride=0,pixel_offset=0;
+bool movie_running=假;
+bool indexed_image=假;
+u8 color_map[256];
+u64 next_frame=0;
+
+声明 capture_screen()->void {
+    如果(!shot_name(假)){confirm_power=5;notify(NOTICE_FAILED);返回;}
+    内存.复制(screen_bytes,转换(u8*,"P5\n320 200\n255\n"),15);
+    循环(i32 y=0;y<200;y++){
+        循环(i32 x=0;x<320;x++){
+            u32 rgb=theme_rgb(canvas[(y*canvas_h/200)*canvas_w+x*canvas_w/320],settings.light);
+            screen_bytes[15+y*320+x]=u8(((rgb>>16)*77+((rgb>>8)&255)*150+(rgb&255)*29)>>8);
+        }
+    }
+    save_shot(64015);
+};
+声明 pgm_number(n:u32)->u32 {
+    u32 v=0;
+    假如(pixel_offset<n && media_bytes[pixel_offset]<=32){pixel_offset++;}
+    假如(pixel_offset<n && media_bytes[pixel_offset]>=48 && media_bytes[pixel_offset]<=57){
+        v=v*10+(media_bytes[pixel_offset++]-48);
+        如果(v>4096) 返回 0;
+    }
+    返回 v;
+};
+声明 open_media(f:FileInfo*)->bool {
+    usize len=0;
+    假如(f->name[len]!=0){len++;}
+    如果(len<5 || f->name[len-4]!=46) 返回 假;
+    设 ext:u8* = f->name+len-3;
+    如果(ext[0]==119 && ext[1]==97 && ext[2]==118){
+        如果(request(SYS_AUDIO,usize(f->name),3)==0) file_message=local_label(转换(u8*,"已播放"),转换(u8*,"Playing"));
+        否则 file_message=local_label(转换(u8*,"无法播放"),转换(u8*,"Playback failed"));
+        返回 真;
+    }
+    indexed_image=ext[0]==98 && ext[1]==109 && ext[2]==112;
+    如果(!indexed_image && (ext[0]!=112 || ext[1]!=103 || ext[2]!=109)) 返回 假;
+    内存.复制(media.name,f->name,NAME_BYTES);
+    media.offset=0;media.length=MAX_FILE_BYTES;media.addr=usize(media_bytes);
+    u64 n=request(SYS_STREAM,usize(&media),0);
+    file_message=local_label(转换(u8*,"图片格式错误"),转换(u8*,"Invalid image"));
+    如果(indexed_image){
+        如果(n<1078 || n>MAX_FILE_BYTES || media_bytes[0]!=66 || media_bytes[1]!=77 ||
+           内存.读32(media_bytes+10)!=1078 || 内存.读32(media_bytes+14)!=40 ||
+           内存.读32(media_bytes+26)!=0x80001 || 内存.读32(media_bytes+30)!=0) 返回 真;
+        picture_w=内存.读32(media_bytes+18);picture_h=内存.读32(media_bytes+22);
+        如果(picture_w==0 || picture_h==0 || picture_w>4096 || picture_h>4096) 返回 真;
+        frame_stride=(picture_w+3)/4*4;
+        如果(n!=1078+frame_stride*picture_h) 返回 真;
+        循环(u32 i=0;i<256;i++){
+            u32 rgb=内存.读32(media_bytes+54+i*4);
+            i32 best=200000;
+            循环(u32 k=0;k<256;k++){
+                u32 other=theme_rgb(k,settings.light);
+                i32 r=i32((rgb>>16)&255)-i32(other>>16);
+                i32 g=i32((rgb>>8)&255)-i32((other>>8)&255),b=i32(rgb&255)-i32(other&255);
+                i32 distance=r*r+g*g+b*b;
+                如果(distance<best){best=distance;color_map[i]=u8(k);}
+                如果(best==0) 跳出;
+            }
+        }
+        reset_markup();pixel_offset=1078;frame_count=1;frame_index=0;movie_running=假;
+        file_message=空;file_mode=MEDIA_MODE;返回 真;
+    }
+    如果(n<10 || n>MAX_FILE_BYTES || media_bytes[0]!=80 || media_bytes[1]!=53) 返回 真;
+    pixel_offset=2;
+    picture_w=pgm_number(u32(n));picture_h=pgm_number(u32(n));
+    如果(picture_w==0 || picture_h==0 || pgm_number(u32(n))!=255 ||
+       pixel_offset>=n || media_bytes[pixel_offset++]>32) 返回 真;
+    frame_stride=pixel_offset+picture_w*picture_h;
+    如果(n%frame_stride!=0) 返回 真;
+    frame_count=u32(n/frame_stride);
+    循环(u32 k=1;k<frame_count;k++){
+        循环(u32 j=0;j<pixel_offset;j++){
+            如果(media_bytes[k*frame_stride+j]!=media_bytes[j]) 返回 真;
+        }
+    }
+    file_message=空;file_mode=MEDIA_MODE;
+    frame_index=0;next_frame=request(SYS_TICKS,0,0)+10;movie_running=真;
+    返回 真;
+};
+声明 draw_media(w:A3矩形*)->void {
+    A3矩形 box;
+    media_bounds(w,&box);
+    i32 wide=box.w,high=box.h,left=box.x,top=box.y+high-1;
+    设 src:u8* = media_bytes+pixel_offset+frame_index*frame_stride;
+    循环(i32 y=upper(0,top-clip_t+1);y<high && top-y>=clip_b;y++){
+        循环(i32 x=upper(0,clip_l-left);x<wide && left+x<clip_r;x++){
+            u32 py=u32(y)*picture_h/u32(high),px=u32(x)*picture_w/u32(wide);
+            如果(indexed_image){
+                u32 pos=(picture_h-1-py)*frame_stride+px;
+                u8 color=ink_layer[pos];
+                如果(color==0) color=color_map[src[pos]];
+                A3_点(left+x,top-y,color);
+            }
+            否则 A3_点(left+x,top-y,u8(96+src[py*picture_w+px]/2));
+        }
+    }
+    如果(frame_count==1){
+        decimal(w->x+66,w->y+16,picture_w);A3_字符(w->x+74,w->y+18,120);
+        decimal(w->x+128,w->y+16,picture_h);
+    } 否则 {
+        decimal(w->x+84,w->y+16,frame_index+1);
+        A3_字符(w->x+88,w->y+18,47);decimal(w->x+146,w->y+16,frame_count);
+    }
+};
+
+// 四位定点数。中间值保持在有符号 64 位内；除法向零截断。
+预处理.有 CALC_SCALE 10000
+i64 calc_value=0,calc_rhs=0;
+i32 decimals=-1;
+u8 calc_op=0;
+bool calc_bad=假,calc_new=真;
+声明 power10(n:i32)->i64 {
+    i64 v=1;假如(n>0){v*=10;n--;}
+    返回 v;
+};
+声明 magnitude(v:i64)->i64 {如果(v<0) 返回 -v;返回 v;};
+声明 calculator_input(key:u64)->void {
+    如果(key==99 || key==67){calc_value=0;calc_rhs=0;calc_op=0;calc_bad=假;calc_new=真;decimals=-1;返回;}
+    如果(calc_bad) 返回;
+    如果(key==8 || key==60){
+        如果(decimals>0){
+            i64 place=power10(5-decimals);
+            calc_value=calc_value/place*place;
+        } 又如果(decimals<0) calc_value=calc_value/100000*CALC_SCALE;
+        如果(decimals>=0) decimals--;
+        返回;
+    }
+    如果(key==37){calc_value/=100;calc_new=真;decimals=-1;返回;}
+    如果(key==110){calc_value=-calc_value;返回;}
+    如果((key>=48 && key<=57) || key==46){
+        如果(calc_new){calc_value=0;decimals=-1;}
+        calc_new=假;
+        如果(key==46){如果(decimals<0) decimals=0;返回;}
+        i64 digit=i64(key)-48;
+        如果(calc_value<0) digit=-digit;
+        如果(decimals<0) calc_value=calc_value*10+digit*CALC_SCALE;
+        又如果(decimals<4){decimals++;calc_value+=digit*power10(4-decimals);}
+    } 又如果(key==43 || key==45 || key==42 || key==47 || key==10 || key==61){
+        如果(calc_op!=0 && !calc_new){
+            如果(calc_op==43) calc_value=calc_rhs+calc_value;
+            如果(calc_op==45) calc_value=calc_rhs-calc_value;
+            如果(calc_op==42){
+                如果(calc_value!=0 && magnitude(calc_rhs)>214748364800000000/magnitude(calc_value)){calc_bad=真;返回;}
+                calc_value=calc_rhs*calc_value/CALC_SCALE;
+            }
+            如果(calc_op==47){
+                如果(calc_value==0){calc_bad=真;返回;}
+                calc_value=calc_rhs*CALC_SCALE/calc_value;
+            }
+        }
+        calc_op=u8(key);calc_rhs=calc_value;calc_new=真;decimals=-1;
+        如果(key==10 || key==61) calc_op=0;
+    }
+    如果(calc_value>21474836479999 || calc_value< -21474836480000) calc_bad=真;
+};
+声明 calc_display(right:i32,y:i32)->void {
+    i64 v=magnitude(calc_value);
+    i32 digits=decimals;
+    如果(digits<0 && v%CALC_SCALE!=0){
+        digits=4;
+        假如(digits>0 && v%power10(5-digits)==0){digits--;}
+    }
+    如果(digits>=0){
+        循环(i32 i=digits;i>0;i--){
+            right-=10;A3_字符(right,y+2,u8(48+v/power10(4-i)%10));
+        }
+        right-=10;A3_字符(right,y+2,46);
+    }
+    decimal(right,y,u64(v/CALC_SCALE));
+    如果(calc_value<0){
+        right-=20;假如(v>=100000){right-=10;v/=10;}
+        A3_字符(right,y+2,45);
+    }
+};
+声明 calculator_panel(w:A3矩形*,click:bool)->void {
+    i32 cx=w->x+w->w/2,y=w->y+w->h-104;
+    i32 width=lower(124,(w->w-40)/4),pitch=limit((w->h-168)/5,28,82);
+    i32 x=cx-2*width;
+    如果(!click){
+        A3矩形 display=[x,y-8,4*width-6,40];
+        A3_边框(&display,9,1);
+        如果(calc_bad) A3_标签(x+14,y,转换(u8*,"Error"));
+        否则 calc_display(cx+76,y);
+        如果(calc_op!=0) A3_字符(cx+94,y+2,calc_op);
+    }
+    设 keys:u8* = 转换(u8*,"C%</789*456-123+n0.=");
+    循环(i32 i=0;i<20;i++){
+        i32 line=y-14-(i/4+1)*pitch;
+        如果(line<w->y+50) 跳出;
+        A3矩形 key=[x+i%4*width,line,width-6,pitch-5];
+        如果(click){
+            如果(A3_命中(&key,pointer_x,pointer_y)){calculator_input(keys[i]);invalidate(CALC);返回;}
+            继续;
+        }
+        i32 edge=1;如果(i==19) edge=2;
+        A3_边框(&key,9,edge);
+        i32 mid=key.x+key.w/2,base=key.y+key.h/2-10;
+        如果(i==16) A3_标签(mid-15,base-2,转换(u8*,"+/-"));
+        否则 A3_字符(mid-5,base,keys[i]);
+    }
+};

@@ -1,0 +1,551 @@
+// 文件管理和回收站共用一份目录快照。编辑缓冲与便笺分开。
+预处理.有 LIST_MODE 0
+预处理.有 NAME_MODE 1
+预处理.有 EDIT_MODE 2
+u32 file_mode=0;
+i32 selected[2];
+A3输入框 buffer;
+A3控件 editor;
+TextFile original;
+u64 original_size=0;
+u8* file_message=空;
+u8 folder[64];
+usize folder_len=0,file_op=0,erase_op=0;
+FileOperation names;
+StorageInfo disk;
+bool package_failed=假;
+bool close_after=假;
+u8 clip_path[64];
+bool clip_move=假;
+i32 clicked_index=-1;
+u64 clicked_at=0;
+声明 file_clip(key:u64)->void {
+    file_message=空;
+    entries(FILES);invalidate(FILES);
+    如果(key==KEY_COPY || key==KEY_CUT){
+        设 chosen:FileInfo* = item_at(FILES,selected[0]);
+        如果(chosen==空) 返回;
+        内存.复制(clip_path,chosen->name,NAME_BYTES);clip_move=key==KEY_CUT;
+        如果(clip_move) file_message=local_label(转换(u8*,"已剪切"),转换(u8*,"Cut"));
+        否则 file_message=local_label(转换(u8*,"已复制"),转换(u8*,"Copied"));
+        返回;
+    }
+    如果(key!=KEY_PASTE || clip_path[0]==0) 返回;
+    usize n=0,start=0;
+    假如(n<NAME_BYTES && clip_path[n]!=0){
+        如果(clip_path[n]==47) start=n+1;
+        n++;
+    }
+    如果(n-start+folder_len>=NAME_BYTES){file_message=local_label(转换(u8*,"路径过长"),转换(u8*,"Path too long"));返回;}
+    FileOperation op;
+    内存.复制(op.src,clip_path,NAME_BYTES);
+    内存.复制(op.dst,folder,folder_len);
+    内存.复制(op.dst+folder_len,clip_path+start,n-start);
+    op.dst[folder_len+n-start]=0;
+    usize action_id=OP_COPY;
+    如果(clip_move) action_id=OP_MOVE;
+    如果(request(SYS_FILE_OP,usize(&op),action_id)!=0){
+        file_message=local_label(转换(u8*,"粘贴失败"),转换(u8*,"Paste failed"));notify(NOTICE_FAILED);返回;
+    }
+    如果(clip_move) clip_path[0]=0;
+    clear_search();read_directory();notify(NOTICE_MOVED);
+};
+声明 edited_file()->bool {
+    如果(file_mode==MEDIA_MODE && indexed_image) 返回 pen_count!=0;
+    如果(file_mode!=EDIT_MODE) 返回 假;
+    如果(u64(buffer.count)!=original_size) 返回 真;
+    循环(i32 i=0;i<buffer.count;i++){
+        如果(buffer.text[i]!=original.text[i]) 返回 真;
+    }
+    返回 假;
+};
+声明 ask_discard(close:bool)->bool {
+    如果(!edited_file()) 返回 假;
+    如果(active!=FILES) launch(FILES);
+    close_after=close;show_panel(SAVE_PANEL);
+    返回 真;
+};
+声明 save_choice(key:u64)->void {
+    如果(key==99 || key==8){show_panel(0);返回;}
+    如果(key!=115 && key!=KEY_SAVE && key!=10 && key!=100) 返回;
+    show_panel(0);
+    如果(file_mode==MEDIA_MODE){
+        如果(key!=100 && !save_markup()) 返回;
+        reset_markup();file_mode=LIST_MODE;file_message=空;
+    }
+    又如果(key==100){file_message=空;file_mode=LIST_MODE;}
+    否则 save_file();
+    如果(close_after && file_mode==LIST_MODE) hide_window(FILES,真);
+};
+声明 save_dialog(click:bool)->void {
+    i32 width=lower(432,canvas_w-12);
+    A3矩形 box=[(canvas_w-width)/2,(canvas_h-168)/2-slide,width,168];
+    i32 x=box.x+12,y=box.y+16,step=(width-20)/3;
+    如果(!click){
+        surface(&box,16,2);
+        A3_标签(x+8,y+100,local_label(转换(u8*,"保存更改？"),转换(u8*,"Save changes?")));
+        如果(file_mode==MEDIA_MODE) A3_标签(x+8,y+60,local_label(转换(u8*,"另存为新图片"),转换(u8*,"Save as new image")));
+        否则 A3_短名称(x+8,y+60,original.name,width-42);
+    }
+    如果(action(x,y,step-6,local_label(转换(u8*,"保存 S"),转换(u8*,"Save S")),60,click)) save_choice(115);
+    又如果(action(x+step,y,step-6,local_label(转换(u8*,"放弃 D"),转换(u8*,"Discard D")),60,click)) save_choice(100);
+    又如果(action(x+step*2,y,step-6,local_label(转换(u8*,"取消 C"),转换(u8*,"Cancel C")),60,click)) save_choice(99);
+};
+
+声明 launch_file(f:FileInfo*,script:bool,mode:u64)->void {
+    FileOperation app;
+    如果(script){
+        内存.复制(app.src,转换(u8*,"atvm.user"),10);
+        内存.复制(app.dst,f->name,NAME_BYTES);
+    } 否则 内存.复制(app.src,f->name,NAME_BYTES);
+    如果(request(SYS_START,usize(&app),mode)>TASK_COUNT){
+        file_message=local_label(转换(u8*,"启动失败"),转换(u8*,"Launch failed"));notify(NOTICE_FAILED);返回;
+    }
+    launch(SHELL);
+};
+声明 suffix(f:FileInfo*,ending:u8*)->bool {
+    usize n=0,len=0;
+    假如(f->name[n]!=0){n++;}
+    假如(ending[len]!=0){len++;}
+    如果(n<=len) 返回 假;
+    循环(usize i=0;i<len;i++){如果(f->name[n-len+i]!=ending[i]) 返回 假;}
+    返回 真;
+};
+
+声明 in_folder(f:FileInfo*,id:u32)->bool {
+    如果(f->name[0]==0 || f->deleted!=id-FILES) 返回 假;
+    如果(id==TRASH) 返回 真;
+    循环(usize j=0;j<folder_len;j++){如果(folder[j]!=f->name[j]) 返回 假;}
+    循环(j=folder_len;f->name[j]!=0;j++){如果(f->name[j]==47) 返回 假;}
+    返回 真;
+};
+声明 parent_folder()->void {
+    如果(folder_len>0) folder_len--;
+    假如(folder_len>0 && folder[folder_len-1]!=47){folder_len--;}
+    folder[folder_len]=0;
+    selected[0]=0;
+};
+
+声明 read_directory()->void {
+    如果(request(SYS_DIRECTORY,usize(&files),0)!=0) terminate(21);
+    request(SYS_STORAGE,usize(&disk),0);
+    refresh_catalog();
+    如果(menu && launcher_len!=0){index_apps();redraw();}
+    read_dictionary();
+    如果(spelled!=0 && ime_editor()!=空){ime_page=0;ime_layout(ime_editor());}
+    如果(folder_len>0){
+        bool found=假;
+        循环(usize k=0;k<FS_SLOTS;k++){
+            设 f:FileInfo* = &files.items[k];
+            如果((f->flags&(IS_DIR|IN_BIN))!=IS_DIR) 继续;
+            usize n=0;
+            假如(n<folder_len-1 && folder[n]==f->name[n]){n++;}
+            如果(n==folder_len-1 && f->name[n]==0) found=真;
+        }
+        如果(!found){folder_len=0;folder[0]=0;selected[0]=0;}
+    }
+    如果(visible(FILES)) invalidate(FILES);
+    如果(visible(TRASH)) invalidate(TRASH);
+    如果(visible(PC)) invalidate(PC);
+};
+
+u8 query_text[64];
+i32 query_len=0,sort_mode=0;
+bool finding=假;
+i32 view_slots[2][64],view_count[2];
+声明 clear_search()->void {query_len=0;query_text[0]=0;finding=假;selected[0]=0;};
+声明 folded(c:u8)->u8 {如果(c>=65 && c<=90) 返回 u8(c+32);返回 c;};
+声明 contains_name(name:u8*)->bool {
+    如果(query_len==0) 返回 真;
+    假如(*name!=0){
+        i32 j=0;
+        假如(j<query_len && folded(name[j])==folded(query_text[j])){j++;}
+        如果(j==query_len) 返回 真;
+        name++;
+    }
+    返回 假;
+};
+声明 before_file(a:FileInfo*,b:FileInfo*)->bool {
+    如果((a->flags&IS_DIR)!=(b->flags&IS_DIR)) 返回 (a->flags&IS_DIR)!=0;
+    如果(sort_mode==2 && a->bytes!=b->bytes) 返回 a->bytes>b->bytes;
+    usize i=folder_len;
+    假如(a->name[i]!=0 && folded(a->name[i])==folded(b->name[i])){i++;}
+    返回 folded(a->name[i])<folded(b->name[i]);
+};
+声明 entries(id:u32)->i32 {
+    i32 count=0,slot=i32(id-FILES);
+    循环(i32 i=0;i<FS_SLOTS;i++){
+        设 f:FileInfo* = &files.items[i];
+        如果(!in_folder(f,id) || (id==FILES && !contains_name(f->name+folder_len))) 继续;
+        i32 j=count;
+        假如(id==FILES && sort_mode!=0 && j>0 && before_file(f,&files.items[view_slots[slot][j-1]])){
+            view_slots[slot][j]=view_slots[slot][j-1];j--;
+        }
+        view_slots[slot][j]=i;count++;
+    }
+    view_count[slot]=count;
+    返回 count;
+};
+声明 item_at(id:u32,index:i32)->FileInfo* {
+    如果(index<0 || index>=view_count[id-FILES]) 返回 空;
+    返回 &files.items[view_slots[id-FILES][index]];
+};
+声明 file_rows(w:A3矩形*)->i32 {
+    如果(w==&windows[FILES]) 返回 upper(1,(w->h-158)/34);
+    返回 upper(1,(w->h-116)/34);
+};
+声明 file_toolbar(w:A3矩形*,click:bool)->void {
+    i32 x=w->x+14,y=w->y+w->h-94,r=w->x+w->w-14;
+    设 label:u8* = local_label(转换(u8*,"默认"),转换(u8*,"Default"));
+    如果(sort_mode==1) label=local_label(转换(u8*,"名称"),转换(u8*,"Name"));
+    如果(sort_mode==2) label=local_label(转换(u8*,"大小"),转换(u8*,"Size"));
+    如果(action(r-86,y,86,label,70,click)){finding=假;file_key(FILES,115);返回;}
+    如果(action(r-128,y,36,转换(u8*,"x"),10,click)){clear_search();返回;}
+    A3矩形 field=[x,y,r-x-134,34];
+    如果(click){finding=A3_命中(&field,pointer_x,pointer_y);返回;}
+    i32 edge=1;如果(finding) edge=2;
+    A3_边框(&field,8,edge);
+    如果(query_len==0 && !finding) A3_标签(x+9,y+6,local_label(转换(u8*,"搜索 /"),转换(u8*,"Search /")));
+    否则 {
+        i32 start=upper(0,query_len-(field.w-22)/10);
+        A3_短名称(x+9,y+6,query_text+start,field.w-18);
+        如果(finding) A3_填充(x+10+(query_len-start)*10,y+7,2,19,89);
+    }
+};
+声明 file_box(w:A3矩形*)->void {
+    A3_矩形(&editor.box,w->x+22,w->y+58,w->w-44,w->h-124);
+    editor.focus=active==FILES;
+};
+
+声明 new_file()->void {
+    内存.清零(&buffer,布局.大小(A3输入框));
+    内存.清零(&original,布局.大小(TextFile));
+    original_size=NOT_FOUND;
+    file_mode=NAME_MODE;
+    file_op=0;
+};
+
+声明 open_file(f:FileInfo*)->void {
+    如果(f==空) 返回;
+    如果((f->flags&IS_DIR)!=0){
+        usize n=0;
+        假如(f->name[n]!=0){n++;}
+        如果(n>=NAME_BYTES-1){file_message=local_label(转换(u8*,"路径过长"),转换(u8*,"Path too long"));返回;}
+        内存.复制(folder,f->name,n);
+        folder[n]=47;folder[n+1]=0;folder_len=n+1;
+        clear_search();
+        返回;
+    }
+    如果(open_media(f)) 返回;
+    如果(suffix(f,转换(u8*,".user"))){launch_file(f,假,1);返回;}
+    如果(suffix(f,转换(u8*,".aop"))){
+        内存.复制(names.src,f->name,NAME_BYTES);
+        如果(request(SYS_FILE_OP,usize(&names),OP_INSTALL)==0){
+            file_message=local_label(转换(u8*,"已安装"),转换(u8*,"Installed"));read_directory();notify(NOTICE_INSTALL);
+        } 否则 file_message=local_label(转换(u8*,"安装失败"),转换(u8*,"Install failed"));
+        返回;
+    }
+    内存.复制(original.name,f->name,NAME_BYTES);
+    original_size=request(SYS_READ,usize(&original),0);
+    如果(original_size>TEXT_BYTES){file_message=local_label(转换(u8*,"读取失败"),转换(u8*,"Read failed"));返回;}
+    内存.清零(&buffer,布局.大小(A3输入框));
+    内存.复制(buffer.text,original.text,original_size);
+    buffer.count=i32(original_size);
+    buffer.caret=buffer.count;
+    begin_file_edit();
+};
+
+声明 launch_result(result:u32)->void {
+    如果(result<WINDOW_END){launch(result);返回;}
+    如果(result>=WINDOW_END+FS_SLOTS) 返回;
+    u32 slot=result-WINDOW_END;
+    u8 path[64];
+    内存.复制(path,files.items[slot].name,NAME_BYTES);
+    launch(FILES);
+    如果(file_mode!=LIST_MODE){
+        file_message=local_label(转换(u8*,"请先返回列表"),转换(u8*,"Return to list first"));invalidate(FILES);返回;
+    }
+    设 f:FileInfo* = &files.items[slot];
+    如果(path[0]==0 || f->deleted!=0) 返回;
+    usize base=0;
+    循环(usize j=0;j<NAME_BYTES;j++){
+        如果(f->name[j]!=path[j]){notify(NOTICE_FAILED);返回;}
+        如果(path[j]==0) 跳出;
+        如果(path[j]==47) base=j+1;
+    }
+    folder_len=base;内存.复制(folder,path,base);folder[base]=0;
+    clear_search();
+    i32 n=entries(FILES);
+    循环(i32 i=0;i<n;i++){如果(view_slots[0][i]==i32(slot)) selected[0]=i;}
+    // 搜索结果不直接执行或安装程序。先显示它在文件管理器中的位置。
+    如果(!suffix(f,转换(u8*,".user")) && !suffix(f,转换(u8*,".aop"))) open_file(f);
+    invalidate(FILES);
+};
+
+声明 unchanged(file:TextFile*)->bool {
+    u64 size=request(SYS_READ,usize(file),0);
+    如果(size!=original_size) 返回 假;
+    如果(size==NOT_FOUND) 返回 真;
+    循环(usize i=0;i<size;i++){
+        如果(file->text[i]!=original.text[i]) 返回 假;
+    }
+    返回 真;
+};
+
+TextFile file;
+声明 save_file()->void {
+    内存.清零(&file,布局.大小(TextFile));
+    如果(file_mode==NAME_MODE){
+        如果(buffer.count==0){file_message=local_label(转换(u8*,"请输入文件名"),转换(u8*,"Enter a name"));返回;}
+        usize prefix=folder_len,skip=0;
+        如果(buffer.text[0]==47){prefix=0;skip=1;}
+        如果(usize(buffer.count)-skip+prefix>=NAME_BYTES){file_message=local_label(转换(u8*,"路径过长"),转换(u8*,"Path too long"));返回;}
+        内存.复制(file.name,folder,prefix);
+        内存.复制(file.name+prefix,buffer.text+skip,usize(buffer.count)-skip);
+        如果(file_op!=0){
+            如果(file_op==OP_MKDIR) 内存.复制(names.src,file.name,NAME_BYTES);
+            否则 内存.复制(names.dst,file.name,NAME_BYTES);
+            如果(request(SYS_FILE_OP,usize(&names),file_op)!=0){
+                file_message=local_label(转换(u8*,"路径或权限错误"),转换(u8*,"Bad path or denied"));返回;
+            }
+            file_mode=LIST_MODE;read_directory();notify(NOTICE_MOVED);返回;
+        }
+        u64 result=request(SYS_READ,usize(&file),0);
+        如果(result!=NOT_FOUND){
+            file_message=local_label(转换(u8*,"名称无效或已存在"),转换(u8*,"Invalid or duplicate name"));
+            返回;
+        }
+        内存.复制(original.name,file.name,NAME_BYTES);
+        内存.清零(&buffer,布局.大小(A3输入框));
+        begin_file_edit();
+        返回;
+    }
+    内存.复制(file.name,original.name,NAME_BYTES);
+    如果(!unchanged(&file)){
+        file_message=local_label(转换(u8*,"文件已变更"),转换(u8*,"File changed"));
+        notify(NOTICE_FAILED);
+        返回;
+    }
+    内存.复制(file.text,buffer.text,usize(buffer.count));
+    u64 status=request(SYS_WRITE,usize(&file),u64(buffer.count));
+    如果(status==IN_TRASH) file_message=local_label(转换(u8*,"请先还原"),转换(u8*,"Restore first"));
+    又如果(status==DISK_FULL) file_message=local_label(转换(u8*,"目录已满"),转换(u8*,"Folder full"));
+    又如果(status>TEXT_BYTES) file_message=local_label(转换(u8*,"保存失败"),转换(u8*,"Save failed"));
+    否则 {
+        file_mode=LIST_MODE;
+        notify(NOTICE_SAVED);
+        read_directory();
+        循环(i32 n=0;n<entries(FILES);n++){
+            设 f:FileInfo* = item_at(FILES,n);
+            i32 j=0;
+            假如(j<NAME_BYTES && f->name[j]==file.name[j] && file.name[j]!=0){j++;}
+            如果(j<NAME_BYTES && f->name[j]==0 && file.name[j]==0) selected[0]=n;
+        }
+    }
+};
+
+声明 change_trash(id:u32,f:FileInfo*)->void {
+    如果(f==空) 返回;
+    u64 remove=0;
+    如果(id==FILES) remove=1;
+    如果(request(SYS_RECYCLE,usize(f->name),remove)!=0){
+        file_message=local_label(转换(u8*,"操作失败"),转换(u8*,"Action failed"));
+        notify(NOTICE_FAILED);
+        返回;
+    }
+    如果(remove!=0) notify(NOTICE_TRASH);否则 notify(NOTICE_RESTORE);
+    read_directory();
+};
+
+声明 file_key(id:u32,key:u64)->void {
+    file_message=空;
+    invalidate(id);
+    如果(id==FILES && file_mode==MEDIA_MODE){
+        如果(key==32 && frame_count>1) movie_running=!movie_running;
+        如果(key==10 || key==8){如果(!ask_discard(假)) file_mode=LIST_MODE;}
+        如果(indexed_image && key==109) marking=!marking;
+        如果(indexed_image && key>=49 && key<=54){pen_color=u32(key-49);marking=真;}
+        如果(indexed_image && key==KEY_SAVE) save_markup();
+        返回;
+    }
+    如果(id==FILES && file_mode!=LIST_MODE){
+        如果(key==KEY_SAVE || (key==10 && file_mode==NAME_MODE)) save_file();
+        又如果(file_mode!=NAME_MODE || key<32 || key>126 || buffer.count<NAME_BYTES-1)
+            A3_输入框按键(&buffer,key);
+        返回;
+    }
+    如果(id==FILES){
+        如果(key==47){finding=真;返回;}
+        如果(finding){
+            如果(key==10 || key==KEY_DOWN || key==KEY_UP){finding=假;返回;}
+            如果(key==8 && query_len==0){finding=假;返回;}
+            如果(key==8) query_len--;
+            又如果(key>=32 && key<=126 && query_len<63) query_text[query_len++]=u8(key);
+            query_text[query_len]=0;selected[0]=0;返回;
+        }
+        如果(key==115){sort_mode=(sort_mode+1)%3;selected[0]=0;返回;}
+        如果(key==8 && query_len!=0){clear_search();返回;}
+    }
+    i32 count=entries(id);
+    设 index:i32* = &selected[id-FILES];
+    设 cur:FileInfo* = item_at(id,*index);
+    如果(id==TRASH && erase_op!=0){
+        如果(key==10){
+            如果(request(SYS_FILE_OP,usize(&names),erase_op)!=0) file_message=local_label(转换(u8*,"操作失败"),转换(u8*,"Action failed"));
+            read_directory();
+        }
+        erase_op=0;返回;
+    }
+    如果(id==TRASH && cur!=空 && (key==KEY_DELETE || key==101)){
+        erase_op=OP_ERASE;
+        如果(key==101) erase_op=OP_EMPTY;
+        内存.复制(names.src,cur->name,NAME_BYTES);
+        返回;
+    }
+    如果(id==FILES && key==8){parent_folder();返回;}
+    如果(id==FILES && cur!=空 && (key==120 || key==98) && suffix(cur,转换(u8*,".at"))){
+        如果(key==98) launch_file(cur,真,3);
+        否则 launch_file(cur,真,1);
+        返回;
+    }
+    如果(id==FILES && (key==100 || (cur!=空 && (key==99 || key==109 || key==114 || key==112 || key==117)))){
+        new_file();
+        file_op=OP_MKDIR;
+        如果(key!=100){
+            内存.复制(names.src,cur->name,NAME_BYTES);
+            file_op=OP_MOVE;
+            如果(key==99) file_op=OP_COPY;
+            如果(key==112) file_op=OP_PACK;
+            如果(key==117) file_op=OP_UNPACK;
+        }
+        返回;
+    }
+    如果(key==KEY_UP || key==KEY_LEFT) *index=upper(0,*index-1);
+    又如果(key==KEY_DOWN || key==KEY_RIGHT) *index=limit(*index+1,0,upper(count-1,0));
+    又如果(key==10 && id==FILES) open_file(item_at(id,*index));
+    又如果((key==110 || key==78) && id==FILES) new_file();
+    又如果((key==10 && id==TRASH) || (key==KEY_DELETE && id==FILES))
+        change_trash(id,item_at(id,*index));
+};
+
+// 按钮布局既用于绘制也用于命中测试，窄屏保留翻页和主要操作。
+声明 file_actions(id:u32,click:bool)->void {
+    设 w:A3矩形* = &windows[id];
+    i32 x=w->x+16,y=w->y+12,right=w->x+w->w-16;
+    如果(id==FILES && file_mode==MEDIA_MODE){
+        如果(action(right-72,y,72,local_label(转换(u8*,"返回"),转换(u8*,"Back")),40,click)) file_key(id,8);
+        如果(indexed_image && w->w>=420) markup_bar(w,click);
+        如果(frame_count>1 && action(right-194,y,114,local_label(转换(u8*,"播放或暂停"),转换(u8*,"Play/pause")),100,click)) file_key(id,32);
+        返回;
+    }
+    如果(id==FILES && file_mode!=LIST_MODE){
+        设 label:u8* = local_label(转换(u8*,"保存"),转换(u8*,"Save"));
+        如果(file_mode==NAME_MODE) label=local_label(转换(u8*,"确定"),转换(u8*,"OK"));
+        如果(action(right-72,y,72,label,40,click)) file_key(id,KEY_SAVE);
+        又如果(action(right-154,y,72,local_label(转换(u8*,"取消"),转换(u8*,"Cancel")),40,click)){
+            如果(ask_discard(假)) 返回;
+            file_mode=LIST_MODE;file_message=空;invalidate(FILES);
+        }
+        返回;
+    }
+    i32 count=entries(id),step=file_rows(w);
+    设 sel:i32* = &selected[id-FILES];
+    如果(count>step){
+        如果(action(x,y,32,转换(u8*,"<"),10,click)){*sel=upper(0,*sel-step);invalidate(id);}
+        如果(action(x+38,y,32,转换(u8*,">"),10,click)){*sel=lower(count-1,*sel+step);invalidate(id);}
+    }
+    如果(id==TRASH){
+        如果(erase_op!=0){
+            如果(action(right-96,y,96,local_label(转换(u8*,"确认删除"),转换(u8*,"Confirm")),80,click)) file_key(id,10);
+            又如果(action(right-176,y,72,local_label(转换(u8*,"取消"),转换(u8*,"Cancel")),40,click)) file_key(id,8);
+            返回;
+        }
+        如果(count>0 && action(right-72,y,72,local_label(转换(u8*,"还原"),转换(u8*,"Undo")),40,click)) file_key(id,10);
+        如果(count>0 && action(right-184,y,104,local_label(转换(u8*,"永久删除"),转换(u8*,"Erase")),80,click)) file_key(id,KEY_DELETE);
+        如果(count>0 && w->w>=380 && action(right-264,y,72,local_label(转换(u8*,"清空"),转换(u8*,"Empty")),40,click)) file_key(id,101);
+        返回;
+    }
+    如果(folder_len>0 && action(x+76,y,36,转换(u8*,".."),20,click)) file_key(id,8);
+    如果(w->w>=438 && action(right-396,y,76,local_label(转换(u8*,"建目录"),转换(u8*,"Dir")),60,click)) file_key(id,100);
+    如果(action(right-64,y,64,local_label(转换(u8*,"新建"),转换(u8*,"New")),40,click)) file_key(id,110);
+    如果(count==0) 返回;
+    如果(w->w>=438 && action(right-314,y,48,local_label(转换(u8*,"复制"),转换(u8*,"Copy")),40,click)) file_key(id,99);
+    如果(w->w>=438 && action(right-261,y,48,local_label(转换(u8*,"移动"),转换(u8*,"Move")),40,click)) file_key(id,109);
+    如果(action(right-136,y,64,local_label(转换(u8*,"打开"),转换(u8*,"Open")),40,click)) file_key(id,10);
+    如果(action(right-208,y,64,local_label(转换(u8*,"删除"),转换(u8*,"Del")),40,click)) file_key(id,KEY_DELETE);
+};
+
+声明 file_click(id:u32,x:i32,y:i32)->void {
+    设 w:A3矩形* = &windows[id];
+    invalidate(id);
+    如果(y<w->y+52){如果(id==FILES) finding=假;file_actions(id,真);返回;}
+    如果(id==FILES && file_mode==MEDIA_MODE){pen_pointer(真);返回;}
+    如果(id==FILES && file_mode!=LIST_MODE){
+        file_box(w);
+        如果(A3_命中(&editor.box,x,y)) A3_输入框点位置(&buffer,&editor.box,x,y);
+        返回;
+    }
+    i32 list_top=w->y+w->h-60;
+    如果(id==FILES){
+        list_top-=42;
+        如果(y>=list_top){file_toolbar(w,真);返回;}
+        finding=假;
+    }
+    i32 row=(list_top-y)/34;
+    i32 step=file_rows(w),n=selected[id-FILES]/step*step+row;
+    如果(row>=0 && row<step && n<entries(id)){
+        u64 now=request(SYS_TICKS,0,0);
+        如果(id==FILES && clicked_index==n && now-clicked_at<40 && selected[0]==n){
+            clicked_index=-1;file_key(id,10);返回;
+        }
+        clicked_index=-1;
+        如果(id==FILES){clicked_at=now;clicked_index=n;}
+        selected[id-FILES]=n;
+    }
+};
+
+声明 draw_files(id:u32)->void {
+    设 w:A3矩形* = &windows[id];
+    i32 left=w->x+22,top=w->y+w->h-60;
+    如果(id==FILES && file_mode==MEDIA_MODE){draw_media(w);file_actions(id,假);返回;}
+    如果(id==FILES && file_mode!=LIST_MODE){
+        file_box(w);
+        A3_输入框绘制(&buffer,&editor,转换(u8*,""));
+        如果(file_mode==NAME_MODE && buffer.count==0) A3_标签(left+6,top-28,local_label(转换(u8*,"输入文件名"),转换(u8*,"File name")));
+    } 否则 {
+        如果(id==FILES){file_toolbar(w,假);top-=42;}
+        i32 count=entries(id),step=file_rows(w);
+        i32 index=limit(selected[id-FILES],0,upper(count-1,0));
+        selected[id-FILES]=index;
+        如果(count==0){
+            设 hint:u8* = local_label(转换(u8*,"暂无文件"),转换(u8*,"No files"));
+            如果(id==TRASH) hint=local_label(转换(u8*,"回收站为空"),转换(u8*,"Trash is empty"));
+            A3_标签(left,top-34,hint);
+        }
+        循环(i32 row=0;row<step;row++){
+            i32 i=index/step*step+row;
+            如果(i>=count) 跳出;
+            设 f:FileInfo* = item_at(id,i);
+            i32 y=top-30-row*34;
+            如果(index==i){
+                A3矩形 mark=[left-8,y-4,w->w-28,32];
+                A3_边框(&mark,6,1);
+            }
+            设 label:u8* = f->name;
+            如果(id==FILES) label+=folder_len;
+            如果((f->flags&IS_DIR)!=0){
+                A3_填充(left,y+5,19,13,81);A3_填充(left,y+18,9,3,81);
+            } 否则 {
+                A3_填充(left+2,y+3,14,18,89);
+                A3_填充(left+5,y+14,8,2,0);A3_填充(left+5,y+9,6,2,0);
+            }
+            A3_短名称(left+30,y,label,w->w-176);
+            如果((f->flags&IS_DIR)!=0) A3_标签(w->x+w->w-85,y,local_label(转换(u8*,"目录"),转换(u8*,"Dir")));
+            又如果(w->w>=350){
+                decimal(w->x+w->w-44,y,f->bytes);
+                A3_标签(w->x+w->w-34,y,转换(u8*,"B"));
+            }
+        }
+    }
+    file_actions(id,假);
+};

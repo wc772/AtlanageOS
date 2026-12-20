@@ -1,0 +1,284 @@
+// 来宾前端生成有边界检查的栈指令；解释执行和 AMD64 后端共享同一份程序。
+导入.文件("../runtime/app.at");
+导入.文件("atmath.at");
+导入.文件("atfront.at");
+导入.文件("native.at");
+预处理.有 IR_MAX 8192
+usize pc=0,depth=0,blocks=0;
+u32 opcode[8192];
+i64 operand[8192];
+声明 put(op:u32,arg:i64)->void {
+    如果(pc>=IR_MAX) diagnose(转换(u8*,"Program too large"));
+    opcode[pc]=op;operand[pc++]=arg;
+};
+声明 find_local(name:usize)->Binding* {
+    循环(u32 i=symbols;i!=0;i--){如果(same(name,locals[i-1].name)) 返回 &locals[i-1];}
+    diagnose(转换(u8*,"Unknown variable"));
+};
+声明 declare_local(name:usize,kind:u32,count:u32)->u32 {
+    u32 n=count;如果(n==0) n=1;
+    n*=width(kind);
+    如果(symbols>=192 || slots+n>LOCAL_SLOTS) diagnose(转换(u8*,"Too many local values"));
+    循环(u32 i=scope;i<symbols;i++){
+        如果(same(name,locals[i].name)) diagnose(转换(u8*,"Duplicate name"));
+    }
+    设 v:Binding* = &locals[symbols++];
+    v->name=name;v->kind=kind;v->count=count;v->slot=slots;
+    slots+=n;
+    返回 v->slot;
+};
+// 生成相对当前调用帧的槽号。偏移只由已校验的下标和静态字段布局组成。
+声明 address_of(name:usize)->u32 {
+    设 v:Binding* = find_local(name);
+    put(1,v->slot);
+    假如(真){
+        如果(v->count!=0){
+            need(91);expression(1);need(93);put(12,v->count);
+            如果(width(v->kind)!=1){put(1,width(v->kind));put(42,32);}
+            put(43,32);
+        }
+        如果(v->kind<256) 返回 v->kind;
+        设 rec:RecordType* = &records[v->kind-256];
+        need(46);usize field=ident();
+        u32 k=0;
+        假如(k<rec->fields && !same(field,rec->member[k].name)){k++;}
+        如果(k==rec->fields) diagnose(转换(u8*,"Unknown field"));
+        v=&rec->member[k];put(1,v->slot);put(43,32);
+    }
+    返回 0;
+};
+声明 call_function(name:usize)->u32 {
+    如果(!part(code[name+1])){
+        u32 helper_id=0;
+        u8 c=code[name];
+        如果(c==66) helper_id=10;
+        如果(c==69) helper_id=11;
+        如果(c==80) helper_id=12;
+        如果(c==71) helper_id=13;
+        如果(c==83) helper_id=14;
+        如果(c==88) helper_id=15;
+        如果(helper_id!=0 && builder_import){
+            need(40);expression(1);
+            如果(helper_id==12 || helper_id==14){need(44);expression(1);}
+            need(41);put(15,helper_id);返回 32;
+        }
+    }
+    u32 id=0;
+    假如(id<procs && !same(name,functions[id].name)){id++;}
+    如果(id==procs) diagnose(转换(u8*,"Unknown function"));
+    设 fn:Procedure* = &functions[id];
+    need(40);
+    循环(u32 j=0;j<fn->argc;j++){
+        如果(j!=0) need(44);
+        u32 src=expression(1);convert_value(src,fn->args[j].kind);
+    }
+    need(41);put(10,id);
+    返回 fn->result;
+};
+声明 convert_value(src:u32,dst:u32)->void {
+    如果(src==dst) 返回;
+    put(9,dst+src*256);
+};
+声明 priority(c:u8)->u32 {
+    如果(c==60 || c==62 || ((c==61 || c==33) && pos+1<end && code[pos+1]==61)) 返回 1;
+    如果(c==43 || c==45) 返回 2;
+    如果(c==42 || c==47 || c==37) 返回 3;
+    返回 0;
+};
+声明 expression(minimum:u32)->u32 {
+    如果(depth>=16) diagnose(转换(u8*,"Expression too deep"));
+    depth++;spaces();
+    u32 kind=32;
+    如果(here()==40){
+        pos++;kind=expression(1);need(41);
+    } 又如果(here()==45){
+        pos++;put(1,0);kind=expression(4);
+        如果(kind==AT_U64) diagnose(转换(u8*,"Cannot negate u64"));
+        如果(kind!=64) kind=32;
+        put(45,kind);
+    } 又如果(here()>=48 && here()<=57){
+        u64 n=number_literal();
+        如果(n>0x7fffffffffffffff) kind=AT_U64;
+        又如果(n>2147483647) kind=64;
+        put(1,i64(n));
+    } 又如果(take(转换(u8*,"真"))){kind=AT_BOOL;put(1,1);}
+    又如果(take(转换(u8*,"假"))){kind=AT_BOOL;put(1,0);}
+    否则 {
+        u32 cast=read_type();
+        如果(cast!=0 && cast<256){
+            need(40);u32 from=expression(1);need(41);convert_value(from,cast);kind=cast;
+        } 否则 {
+            usize name=ident();spaces();
+            如果(here()==40){
+                kind=call_function(name);
+                如果(kind==0) diagnose(转换(u8*,"Void result"));
+            } 否则 {kind=address_of(name);put(7,0);}
+        }
+    }
+    spaces();
+    假如(priority(here())>=minimum){
+        u8 op=here();u32 prec=priority(op);pos++;
+        如果(prec==1){
+            bool eq=here()==61;如果(eq) pos++;
+            如果(op==61) op=16;
+            又如果(op==33) op=17;
+            又如果(op==60){op=18;如果(eq) op=19;}
+            否则 {op=20;如果(eq) op=21;}
+        }
+        u32 other=expression(prec+1);
+        如果(kind==AT_U64 || other==AT_U64) kind=AT_U64;
+        又如果(kind==64 || other==64 || kind==160 || other==160) kind=64;
+        否则 kind=32;
+        put(op,kind);如果(prec==1) kind=AT_BOOL;
+        spaces();
+    }
+    depth--;返回 kind;
+};
+声明 output_item()->void {
+    spaces();
+    如果(here()!=34){
+        u32 kind=expression(1);put(4,kind);返回;
+    }
+    pos++;
+    usize start=pos;
+    假如(pos<end && here()!=34){
+        如果(here()==92){
+            put(5,i64(start*65536+pos-start));pos++;
+            u8 c=here();
+            如果(c==110) c=10;
+            又如果(c==116) c=9;
+            又如果(c!=34 && c!=92) diagnose(转换(u8*,"Invalid escape"));
+            put(6,c);pos++;start=pos;
+        } 否则 pos++;
+    }
+    put(5,i64(start*65536+pos-start));need(34);
+};
+声明 assignment()->void {
+    bool typed=take(转换(u8*,"设"));
+    u32 kind=0;
+    如果(!typed) kind=read_type();
+    usize name=ident();spaces();
+    如果(typed){need(58);kind=read_type();如果(kind==0) diagnose(转换(u8*,"Unknown type"));}
+    如果(kind!=0){
+        u32 count=array_length();
+        u32 at=declare_local(name,kind,count);
+        spaces();
+        如果(here()==59){
+            如果(count==0) count=1;
+            put(14,at+count*width(kind)*1024);返回;
+        }
+        如果(kind>=256 || count!=0) diagnose(转换(u8*,"Expected field assignment"));
+        need(61);u32 rhs=expression(1);convert_value(rhs,kind);put(3,at);
+    } 又如果(here()==40){
+        call_function(name);put(13,0);
+    } 否则 {
+        kind=address_of(name);
+        need(61);u32 src=expression(1);convert_value(src,kind);put(8,0);
+    }
+};
+声明 statements()->bool {
+    如果(blocks>=12) diagnose(转换(u8*,"Blocks too deep"));
+    u32 outer=scope,base=symbols,saved=slots;
+    如果(blocks!=0) scope=base;
+    blocks++;spaces();
+    bool returned=假;
+    假如(pos<end && here()!=125){
+        bool loop=take(转换(u8*,"假如"));
+        如果(loop || take(转换(u8*,"如果"))){
+            usize begin=pc;
+            need(40);expression(1);need(41);need(123);
+            usize branch=pc;
+            put(30,0);bool left=statements();need(125);
+            如果(loop) put(31,i64(begin));
+            又如果(take(转换(u8*,"否则"))){
+                usize finish=pc;
+                put(31,0);operand[branch]=i64(pc);branch=finish;
+                need(123);bool right=statements();need(125);
+                如果(left && right) returned=真;
+            }
+            operand[branch]=i64(pc);spaces();
+            如果(here()==59){pos++;spaces();}
+            继续;
+        }
+        如果(take(转换(u8*,"打印")) || take(转换(u8*,"输出"))){
+            need(40);
+            若 {
+                output_item();spaces();
+                如果(here()!=44) 跳出;
+                pos++;put(6,32);
+            } 假如(真);
+            need(41);put(6,10);
+        } 又如果(take(转换(u8*,"返回"))){
+            如果(return_type==0) put(1,0);
+            否则 {u32 t=expression(1);convert_value(t,return_type);}
+            put(11,0);returned=真;
+        } 否则 assignment();
+        need(59);spaces();
+    }
+    blocks--;symbols=base;slots=saved;scope=outer;
+    返回 returned;
+};
+声明 compile_source()->void {
+    collect_unit();
+    // 主程序排在最前；所有函数（含开始）使用同样的返回协议。
+    pos=main_start;end=main_end;
+    statements();
+    如果(pos!=end) diagnose(转换(u8*,"Trailing text"));
+    put(1,0);put(11,0);
+    循环(u32 i=0;i<procs;i++){
+        设 fn:Procedure* = &functions[i];
+        fn->entry=pc;pos=fn->begin;end=fn->end;
+        slots=fn->argc;symbols=slots;return_type=fn->result;
+        内存.复制(locals,fn->args,symbols*布局.大小(Binding));
+        put(33,0);
+        bool ok=statements();
+        如果(pos!=end) diagnose(转换(u8*,"Trailing text"));
+        如果(!ok && return_type!=0) diagnose(转换(u8*,"Missing return"));
+        put(1,0);put(11,0);
+    }
+};
+声明 execute()->void {
+    u32 sp=LOCAL_SLOTS,frame=0;
+    usize saved_ip[64];u32 saved_sp[64];
+    设 data:i64* = workspace;
+    usize steps=0;
+    循环(usize i=0;i<pc;i++){
+        如果(steps++>=1000000) diagnose(转换(u8*,"Execution limit"));
+        如果(sp>=FRAME_SLOTS) diagnose(转换(u8*,"Stack limit"));
+        u32 op=opcode[i];i64 arg=operand[i];
+        如果(op==1) data[sp++]=arg;
+        又如果(op==3){sp--;data[arg]=data[sp];}
+        又如果(op==4){sp--;如果(arg==AT_U64) unsigned_print(u64(data[sp]));否则 print_int(data[sp]);}
+        又如果(op==5) print_bytes(code+usize(arg/65536),usize(arg%65536));
+        又如果(op==6){u8 c=u8(arg);print_bytes(&c,1);}
+        又如果(op==7) data[sp-1]=data[data[sp-1]];
+        又如果(op==8){sp-=2;data[data[sp]]=data[sp+1];}
+        又如果(op==9) data[sp-1]=checked_value(data[sp-1],u32(arg));
+        又如果(op==10){
+            设 fn:Procedure* = &functions[arg];
+            sp-=fn->argc;saved_ip[frame]=i;saved_sp[frame]=sp;
+            data=next_frame(data,sp,fn->argc);frame++;sp=LOCAL_SLOTS;i=fn->entry-1;
+        } 又如果(op==11){
+            如果(frame==0) 返回;
+            i64 value=data[sp-1];frame--;i=saved_ip[frame];sp=saved_sp[frame];
+            data=workspace+frame*FRAME_SLOTS;data[sp++]=value;
+        } 又如果(op==12) data[sp-1]=checked_index(data[sp-1],u32(arg));
+        又如果(op==13) sp--;
+        又如果(op==14) clear_slots(data,u32(arg));
+        又如果(op==15) diagnose(转换(u8*,"Builder requires compile"));
+        又如果(op==30 || op==31){
+            bool jump=op==31;
+            如果(op==30){sp--;jump=data[sp]==0;}
+            如果(jump) i=usize(arg)-1;
+        } 又如果(op!=33){
+            sp--;data[sp-1]=checked_math(data[sp-1],data[sp],op,u32(arg));
+        }
+    }
+};
+入口 不返回 声明 atvm_main()->void {
+    如果(request(SYS_ARGUMENT,usize(source.name),0)!=0) terminate(2);
+    compile_source();
+    如果(request(SYS_PUBLISH,0,0)==1) compile_native();
+    否则 execute();
+    terminate(0);
+};

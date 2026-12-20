@@ -1,0 +1,83 @@
+导入.文件("../../arch/x86_64/serial.at");
+导入.文件("../handoff.at");
+导入.文件("../../drivers/splash.at");
+导入.文件("protocols.at");
+导入.文件("acpi.at");
+导入.文件("graphics.at");
+导入.文件("animation.at");
+导入.文件("pe.at");
+导入.文件("disk.at");
+导入.文件("exit.at");
+
+不返回 声明 boot_error(info:BootInfo*,code:u8*,reason:u32)->void {
+    finish_splash(info,真,reason);
+    log_event(info,code);
+    halt_cpu();
+};
+
+入口 调用约定(efiapi) 声明 efi_main(image:p,table:SystemTable*)->u64 {
+    serial_init();
+    设 boot:BootServices* = table->boot;
+    boot->watchdog(0,0,0,空);
+    usize page=0;
+    如果(boot->alloc(0,EFI_LOADER_DATA,1,&page)!=0){
+        BootInfo emergency;
+        如果(find_display(boot,&emergency.fb)){
+            start_animation(boot,&emergency);
+            stop_animation(boot);
+        }
+        boot_error(&emergency,转换(u8*,"AOS:BOOT_FAILED:INFO"),LABEL_NO_MEMORY);
+    }
+    设 info:BootInfo* = 转换(BootInfo*,page);
+    内存.清零(info,PAGE_BYTES);
+    info->magic=BOOT_MAGIC;
+    info->version=BOOT_VERSION;
+    info->bytes=布局.大小(BootInfo);
+    log_event(info,转换(u8*,"AOS:EFI_ENTRY"));
+    choose_mode(boot,image);
+    如果(find_display(boot,&info->fb)){
+        start_animation(boot,info);
+        log_event(info,转换(u8*,"AOS:GOP_READY"));
+    } 否则 {
+        log_event(info,转换(u8*,"AOS:SERIAL_ONLY"));
+    }
+    log_event(info,转换(u8*,"AOS:KERNEL_OPEN"));
+    设 file:File* = open_boot_file(boot,image,转换(u8*,"\\AOS\\KERNEL.SYS"));
+    如果(file==空){
+        stop_animation(boot);
+        boot_error(info,转换(u8*,"AOS:BOOT_FAILED:KERNEL_OPEN"),LABEL_NO_KERNEL);
+    }
+    usize target=read_kernel(boot,file,info);
+    file->close(file);
+    如果(target!=0 && !read_media(boot,image,info)) target=0;
+    stop_animation(boot);
+    如果(target==0) boot_error(info,转换(u8*,"AOS:BOOT_FAILED:KERNEL_IMAGE"),LABEL_BAD_KERNEL);
+    log_event(info,转换(u8*,"AOS:KERNEL_LOADED"));
+    serial_print(转换(u8*,"AOS:IMAGE_BASE="));
+    serial_hex(info->image);
+    serial_print(转换(u8*,"\r\n"));
+    info->stack_bytes=STACK_PAGES*PAGE_BYTES;
+    如果(boot->alloc(0,EFI_LOADER_DATA,STACK_PAGES,&info->stack)!=0)
+        boot_error(info,转换(u8*,"AOS:BOOT_FAILED:STACK"),LABEL_NO_MEMORY);
+    usize trampoline=0x8000;
+    如果(boot->alloc(2,EFI_LOADER_DATA,1,&trampoline)==0) info->ap_page=trampoline;
+    如果(info->media_kind==0 && info->ap_page!=0){
+        设 sleep_cfg:File* = open_boot_file(boot,image,转换(u8*,"\\AOS\\S3.BIN"));
+        如果(sleep_cfg!=空){sleep_cfg->close(sleep_cfg);info->facs=facs_address(table);}
+    }
+    serial_print(转换(u8*,"AOS:STACK_BASE="));
+    serial_hex(info->stack);
+    serial_print(转换(u8*,"\r\n"));
+    如果(!reserve_map(boot,info)) boot_error(info,转换(u8*,"AOS:BOOT_FAILED:MEMORY_MAP"),LABEL_NO_MEMORY);
+    log_event(info,转换(u8*,"AOS:EXIT_BOOT_SERVICES"));
+    u64 status=leave_firmware(boot,image,info);
+    如果(status!=0){
+        serial_print(转换(u8*,"AOS:EFI_STATUS="));
+        serial_hex(status);
+        serial_print(转换(u8*,"\r\n"));
+        boot_error(info,转换(u8*,"AOS:BOOT_FAILED:EXIT"),LABEL_BAD_EXIT);
+    }
+    不安全 {硬件.关中断();}
+    log_event(info,转换(u8*,"AOS:BOOT_SERVICES_EXITED"));
+    enter_kernel(info,target,info->stack+info->stack_bytes);
+};

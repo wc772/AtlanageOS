@@ -1,0 +1,64 @@
+// QEMU NVMe 1.4，命名空间 1，4 KiB 页，管理队列和一个轮询 I/O 队列。
+对齐(4096) u8 nv_sq[2][4096];
+对齐(4096) u8 nv_cq[2][4096];
+usize nv=0,nv_step=4;
+u32 nv_tail[2],nv_phase[2];
+声明 nv_command(q:u32,code:u32,ns:u32,addr:usize,cdw10:u32,cdw11:u32)->bool {
+    u32 slot=nv_tail[q],next=(slot+1)%16;
+    设 cmd:u8* = nv_sq[q]+slot*64;
+    设 done:u8* = nv_cq[q]+slot*16;
+    内存.清零(cmd,64);内存.写32(cmd,code|(slot<<16));
+    内存.写32(cmd+4,ns);内存.写64(cmd+24,addr);
+    内存.写32(cmd+40,cdw10);内存.写32(cmd+44,cdw11);
+    内存.屏障();
+    mm_write(nv,4096+q*2*nv_step,next);
+    u64 start=clock_ticks();
+    假如((内存.易失读16(done+14)&1)!=nv_phase[q]){
+        如果((mm_read(nv,28)&2)!=0){serial_print(转换(u8*,"DISK:NVME_FATAL\r\n"));返回 假;}
+        如果(clock_ticks()-start>storage_wait_ticks){
+            如果((内存.易失读16(done+14)&1)==nv_phase[q]) 跳出;
+            serial_value(转换(u8*,"DISK:NVME_TIMEOUT_QUEUE="),q);返回 假;
+        }
+        不安全 {硬件.暂停();}
+    }
+    内存.屏障();
+    bool ok=内存.易失读16(done+12)==slot && 内存.易失读16(done+10)==q &&
+            (内存.易失读16(done+14)&0xfffe)==0;
+    如果(!ok) serial_value(转换(u8*,"DISK:NVME_STATUS="),内存.易失读16(done+14));
+    nv_tail[q]=next;
+    如果(next==0) nv_phase[q]^=1;
+    mm_write(nv,4096+(q*2+1)*nv_step,next);
+    返回 ok;
+};
+声明 nvme_init(dev:BlockDevice*)->bool {
+    如果((pci_read(9,8)>>8)!=0x010802) 返回 假;
+    nv=pci_read(9,16)&0xfffffff0;
+    如果((pci_read(9,16)&6)==4) nv|=u64(pci_read(9,20))<<32;
+    serial_value(转换(u8*,"NVME:BAR="),nv);
+    nv=storage_enable(9,0,nv,8192);
+    如果(nv==0 || (mm_read(nv,0)&65535)<15 ||
+       (mm_read(nv,4)&0xf0000)!=0) 返回 假;
+    nv_step=4<<(mm_read(nv,4)&15);
+    如果(nv_step>1024) 返回 假;
+    mm_write(nv,20,0);
+    如果(!mm_wait(nv,28,1,0)) 返回 假;
+    mm_write(nv,12,0xffffffff);
+    mm_write(nv,36,0xf000f);
+    mm_write(nv,40,u32(usize(nv_sq[0])));mm_write(nv,44,u32(usize(nv_sq[0])>>32));
+    mm_write(nv,48,u32(usize(nv_cq[0])));mm_write(nv,52,u32(usize(nv_cq[0])>>32));
+    nv_phase[0]=1;nv_phase[1]=1;
+    mm_write(nv,20,0x460001);
+    如果(!mm_wait(nv,28,3,1) || !nv_command(0,6,1,usize(drive_dma),0,0)) 返回 假;
+    serial_value(转换(u8*,"NVME:NSZE="),内存.读64(drive_dma));
+    u32 format=drive_dma[26]&15;
+    如果((内存.读32(drive_dma+128+4*format)&0xffffff)!=0x90000) 返回 假;
+    dev->sectors=内存.读64(drive_dma);
+    返回 nv_command(0,5,0,usize(nv_cq[1]),0xf0001,1) &&
+         nv_command(0,1,0,usize(nv_sq[1]),0xf0001,0x10001);
+};
+声明 nvme_io(op:u32,lba:usize)->bool {
+    如果(op==BLK_FLUSH) 返回 nv_command(1,0,1,0,0,0);
+    u32 code=2;
+    如果(op==BLK_WRITE) code=1;
+    返回 nv_command(1,code,1,usize(drive_dma),u32(lba),u32(lba>>32));
+};

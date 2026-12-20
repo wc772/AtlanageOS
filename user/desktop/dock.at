@@ -1,0 +1,389 @@
+预处理.有 PIN_ICON 8
+预处理.有 ADD_ICON 9
+预处理.有 SOUND_ICON 10
+预处理.有 TRAY_ICON 11
+预处理.有 FROM_DOCK 1
+预处理.有 FROM_MENU 2
+预处理.有 FROM_TILE 3
+预处理.有 HOLD_TICKS 45
+
+u32 picked=DESKTOP,origin=0;
+u64 hold_until=0,wall_time=CALL_ERROR;
+bool carrying=假,over_pin=假;
+i32 start_x=0,start_y=0;
+
+声明 update_time()->void {
+    u64 minutes=local_time();
+    如果(minutes==wall_time) 返回;
+    wall_time=minutes;
+    如果(canvas_w>=720) A3_刷新区域(canvas_w-74,26,54,20);
+    如果(tray || overlay==NEWS_PANEL || visible(CALENDAR)) redraw();
+};
+
+声明 draw_minutes(x:i32,y:i32,minutes:u64)->void {
+    如果(minutes>=1440){A3_标签(x,y,转换(u8*,"--:--"));返回;}
+    u32 h=u32(minutes/60),m=u32(minutes%60);
+    A3_字符(x,y+2,u8(48+h/10));
+    A3_字符(x+10,y+2,u8(48+h%10));
+    A3_字符(x+20,y+2,58);
+    A3_字符(x+30,y+2,u8(48+m/10));
+    A3_字符(x+40,y+2,u8(48+m%10));
+};
+声明 draw_time(x:i32,y:i32)->void {draw_minutes(x,y,wall_time);};
+
+声明 status_icons(click:bool)->bool {
+    i32 x=canvas_w-48;
+    如果(canvas_w>=720) x=canvas_w-190;
+    如果(click){
+        如果(pointer_x<x || pointer_y<12 || pointer_y>=62) 返回 假;
+        如果(canvas_w>=720 && pointer_x>=canvas_w-12){show_desktop();返回 真;}
+        如果(canvas_w>=720 && pointer_x>=canvas_w-80){show_panel(NEWS_PANEL);返回 真;}
+        如果(canvas_w>=720 && pointer_x>=x+34 && pointer_x<x+70){
+            toggle_ime();
+            返回 真;
+        }
+        tray=!tray;
+        menu=假;
+        redraw();
+        返回 真;
+    }
+    icon(TRAY_ICON,x,20,假);
+    如果(canvas_w>=720){
+        如果(chinese) A3_标签(x+42,24,local_label(转换(u8*,"中"),转换(u8*,"CN")));
+        否则 A3_标签(x+42,24,local_label(转换(u8*,"英"),转换(u8*,"EN")));
+        icon(SOUND_ICON,x+74,20,假);
+        draw_time(canvas_w-72,24);
+        A3_填充(canvas_w-10,20,2,32,88);
+        如果(unread) A3_填充(canvas_w-50,14,10,4,89);
+    }
+    返回 假;
+};
+
+声明 status_panel(click:bool)->void {
+    i32 h=lower(190,canvas_h-BAR-12);
+    A3矩形 panel=[canvas_w-286,BAR+4,274,h];
+    i32 x=panel.x+20,y=panel.y+h-40;
+    如果(canvas_h>=470) panel.h+=142;
+    u64 audio=request(SYS_AUDIO,0,0);
+    如果(!click){
+        surface(&panel,14,1);
+        如果(settings.clock==0) A3_标签(x,y,转换(u8*,"UTC+8"));
+        否则 A3_标签(x,y,转换(u8*,"UTC"));
+        draw_time(x+174,y);
+        A3_标签(x,y-32,local_label(转换(u8*,"输入法"),转换(u8*,"Input")));
+        如果(chinese) A3_标签(x+184,y-32,local_label(转换(u8*,"拼音"),转换(u8*,"Pinyin")));
+        否则 A3_标签(x+184,y-32,local_label(转换(u8*,"英文"),转换(u8*,"EN")));
+        A3_标签(x,y-64,local_label(转换(u8*,"音量"),转换(u8*,"Vol")));
+        如果(audio==CALL_ERROR) A3_标签(x+164,y-64,local_label(转换(u8*,"不可用"),转换(u8*,"Off")));
+    }
+    如果(panel.h>190){
+        设 motion:u8* = local_label(转换(u8*,"动画开"),转换(u8*,"Motion on"));
+        如果(!motion_enabled()) motion=local_label(转换(u8*,"动画关"),转换(u8*,"Motion off"));
+        设 net:u8* = local_label(转换(u8*,"联网开"),转换(u8*,"Online"));
+        如果(settings.offline!=0) net=local_label(转换(u8*,"联网关"),转换(u8*,"Offline"));
+        如果(action(x,y+130,112,local_label(转换(u8*,"主题"),转换(u8*,"Theme")),40,click)){option_key(55);返回;}
+        如果(action(x+122,y+130,112,local_label(转换(u8*,"壁纸"),转换(u8*,"Wallpaper")),40,click)){option_key(50);返回;}
+        如果(action(x,y+88,112,motion,60,click)){flag_toggle(REDUCE_MOTION);返回;}
+        如果(action(x+122,y+88,112,net,60,click)){option_key(53);返回;}
+        如果(action(x,y+46,112,local_label(转换(u8*,"通知"),转换(u8*,"Notices")),40,click)){show_panel(NEWS_PANEL);返回;}
+        如果(action(x+122,y+46,112,local_label(转换(u8*,"设置"),转换(u8*,"Settings")),40,click)){open_tools();返回;}
+        如果(!click) A3_填充(x,y+34,234,1,88);
+    }
+    如果(audio!=CALL_ERROR){
+        u64 level=audio&255;
+        设 toggle:u8* = local_label(转换(u8*,"静音"),转换(u8*,"Mute"));
+        如果(audio>=256) toggle=local_label(转换(u8*,"恢复"),转换(u8*,"On"));
+        如果(!click){decimal(x+160,y-64,level);A3_字符(x+161,y-62,37);}
+        u64 status=CALL_ERROR;
+        如果(action(x+46,y-69,54,toggle,40,click)){
+            如果(audio>=256) status=request(SYS_AUDIO,0,2);
+            否则 status=request(SYS_AUDIO,1,2);
+        } 又如果(action(x+104,y-69,24,转换(u8*,"-"),10,click))
+            status=request(SYS_AUDIO,usize(upper(0,i32(level)-5)),1);
+        又如果(action(x+174,y-69,24,转换(u8*,"+"),10,click))
+            status=request(SYS_AUDIO,usize(lower(100,i32(level)+5)),1);
+        又如果(action(x+202,y-69,32,转换(u8*,">"),10,click)) status=request(SYS_AUDIO,0,3);
+        如果(status==0){redraw();返回;}
+    }
+    A3矩形 input_row=[x,y-36,232,32];
+    如果(click && A3_命中(&input_row,pointer_x,pointer_y)){toggle_ime();返回;}
+    i32 left=x;
+    循环(u32 id=0;id<WINDOW_END && left+33<=panel.x+panel.w;id++){
+        如果(!apps[id].minimized || apps[id].desk!=current_desk) 继续;
+        A3矩形 box=[left,panel.y+10,33,34];
+        如果(click && A3_命中(&box,pointer_x,pointer_y)){launch(id);返回;}
+        如果(!click) icon(id,left,box.y,假);
+        left+=33;
+    }
+    如果(!click && left==x) A3_标签(x,panel.y+16,local_label(转换(u8*,"暂无隐藏窗口"),转换(u8*,"No hidden windows")));
+    如果(click){tray=假;redraw();}
+};
+
+声明 cancel_pick()->void {
+    如果(carrying) redraw();
+    picked=DESKTOP;
+    carrying=假;
+};
+
+u64 menu_start=0;
+i32 menu_offset=0;
+声明 toggle_menu()->void {
+    cancel_pick();
+    如果(!menu) read_directory();
+    menu=!menu;
+    如果(menu){
+        launcher_len=0;launcher_query[0]=0;index_apps();
+        menu_start=request(SYS_TICKS,0,0);
+    }
+    tray=假;
+    selection=0;
+    over_pin=假;
+    dragging=假;
+    pressed=-1;
+    redraw();
+};
+
+声明 pick(id:u32,source:u32,now:u64)->void {
+    picked=id;
+    origin=source;
+    start_x=pointer_x;
+    start_y=pointer_y;
+    hold_until=now+HOLD_TICKS;
+};
+
+声明 dock(click:bool,now:u64)->void {
+    如果(status_icons(click)) 返回;
+    如果(canvas_w>=720){
+        A3矩形 task_button=[100,13,88,46];
+        如果(click && A3_命中(&task_button,pointer_x,pointer_y)){show_panel(TASK_VIEW_PANEL);返回;}
+        如果(!click){
+            i32 edge=1;如果(overlay==TASK_VIEW_PANEL) edge=2;
+            A3_边框(&task_button,10,edge);
+            A3_填充(115,30,26,18,89);A3_填充(117,32,22,14,90);
+            A3_填充(122,25,26,18,255);A3_填充(124,27,22,14,90);
+            decimal(174,24,current_desk+1);
+        }
+    }
+    i32 n=1;
+    循环(u32 i=0;i<WINDOW_END;i++){
+        如果(dock_item(i)) n++;
+    }
+    i32 step=lower(56,(canvas_w-400)/n);
+    如果(canvas_w<720) step=lower(56,(canvas_w-56)/n);
+    i32 x=(canvas_w-n*step)/2;
+    如果(canvas_w<720) x-=22;
+    A3矩形 panel=[x-6,8,n*step+12,58];
+    如果(!click){
+        如果(canvas_w>=720) wordmark(22,26);
+        surface(&panel,16,1);
+    }
+    循环(i32 k=-1;k<WINDOW_END;k++){
+        u32 id=DESKTOP;
+        如果(k>=0){
+            id=u32(k);
+            如果(!dock_item(id)) 继续;
+        }
+        i32 cx=x+step/2;
+        如果(click){
+            如果(pointer_x>=x && pointer_x<x+step && A3_命中(&panel,pointer_x,pointer_y)){
+                如果(id==DESKTOP) toggle_menu();
+                又如果(id>=CATALOG_END){
+                    如果(active==id) hide_window(id,假);否则 launch(id);
+                } 否则 pick(id,FROM_DOCK,now);
+                返回;
+            }
+        } 否则 {
+            bool hover=pointer_visible && pointer_x>=x && pointer_x<x+step && A3_命中(&panel,pointer_x,pointer_y);
+            如果(hover && step>=44){
+                A3矩形 hot=[cx-22,15,44,46];
+                A3_边框(&hot,9,1);
+                icon(id,cx-16,23,假);
+            } 否则 icon(id,cx-16,21,假);
+            u32 window=panel_for(id);
+            如果((id==DESKTOP && menu) || (id!=DESKTOP && apps[window].opened)){
+                i32 mark=3;
+                如果((window==active && !menu) || (menu && id==DESKTOP)) mark=11;
+                如果(mark==11) A3_填充(cx-mark,12,2*mark,4,89);
+                又如果(apps[window].desk!=current_desk) A3_填充(cx-mark,13,2*mark,3,88);
+                否则 A3_填充(cx-mark,13,2*mark,3,255);
+            }
+        }
+        x+=step;
+    }
+    如果(click && (menu || tray)){menu=假;tray=假;redraw();}
+};
+
+u32 menu_first=0,menu_rows=0;
+声明 menu_layout(panel:A3矩形*)->i32 {
+    i32 ww=lower(canvas_w-16,342),head=0;
+    如果(canvas_h>=420) head=44;
+    如果(canvas_h>=620 && launcher_len==0) head+=94;
+    i32 room=canvas_h-BAR-24-head;
+    menu_rows=u32(lower(i32(app_count),upper(1,room/38)));
+    如果(menu_rows==0) menu_rows=1;
+    menu_first=(selection/menu_rows)*menu_rows;
+    i32 row=lower(54,room/i32(menu_rows));
+    A3_矩形(panel,(canvas_w-ww)/2,BAR+4-menu_offset,ww,row*i32(menu_rows)+16+head);
+    返回 row;
+};
+
+声明 menu_pointer(click:bool,now:u64)->void {
+    A3矩形 panel;
+    i32 row=menu_layout(&panel);
+    i32 bottom=panel.y+8,right=panel.x+panel.w-8;
+    如果(click && canvas_h>=620 && launcher_len==0 && pointer_y>=panel.y+panel.h-96 &&
+       A3_命中(&panel,pointer_x,pointer_y)){
+        u32 tool=OPTIONS+u32(limit((pointer_x-panel.x-6)/((panel.w-12)/4),0,3));
+        pick(tool,FROM_MENU,now);返回;
+    }
+    bool inside=pointer_x>=panel.x+8 && pointer_x<right &&
+                pointer_y>=bottom && pointer_y<bottom+i32(menu_rows)*row;
+    u32 index=selection;
+    如果(inside){
+        index=menu_first+menu_rows-1-u32((pointer_y-bottom)/row);
+        如果(index>=app_count){index=selection;inside=假;}
+    }
+    如果(click && menu_rows<app_count && pointer_y>=bottom+i32(menu_rows)*row &&
+       A3_命中(&panel,pointer_x,pointer_y)){
+        如果(pointer_x<panel.x+panel.w/2){
+            如果(menu_first==0) selection=app_count-1;否则 selection=menu_first-1;
+        } 否则 {
+            selection=menu_first+menu_rows;
+            如果(selection>=app_count) selection=0;
+        }
+        redraw();返回;
+    }
+    bool pin=inside && app_order[index]<WINDOW_END && pointer_x>=right-50;
+    如果(over_pin!=pin || selection!=index){
+        over_pin=pin;
+        selection=index;
+        A3_刷新区域(panel.x,panel.y,panel.w,panel.h);
+    }
+    如果(!click) 返回;
+    如果(!inside) toggle_menu();
+    又如果(app_order[index]>=WINDOW_END) launch_result(app_order[index]);
+    又如果(pin) change_pin(app_order[index]);
+    否则 pick(app_order[index],FROM_MENU,now);
+};
+
+声明 launcher()->void {
+    A3矩形 panel;
+    i32 row=menu_layout(&panel);
+    surface(&panel,16,1);
+    如果(canvas_h>=420){
+        i32 top=panel.y+panel.h-40,right=panel.x+panel.w-24;
+        如果(canvas_h>=620 && launcher_len==0){
+            i32 step=(panel.w-12)/4;
+            循环(u32 id=OPTIONS;id<=WEB;id++){
+                i32 cx=panel.x+6+i32(id-OPTIONS)*step+step/2;
+                icon(id,cx-16,top-12,假);
+                设 label:u8* = apps[id].name;
+                i32 half=apps[id].label_w/2;
+                如果(id==OPTIONS && settings.english==0){label=转换(u8*,"设置");half=20;}
+                如果(id==CALC && settings.english!=0){label=转换(u8*,"Calc");half=20;}
+                A3_标签(cx-half,top-44,label);
+            }
+            A3_填充(panel.x+20,top-58,panel.w-40,1,88);
+            top-=94;
+        }
+        如果(launcher_len!=0) A3_短名称(panel.x+24,top,launcher_query,upper(90,panel.w-164));
+        否则 A3_标签(panel.x+24,top,local_label(转换(u8*,"所有应用"),转换(u8*,"All apps")));
+        如果(menu_rows<app_count){
+            A3_字符(right-102,top+2,60);
+            decimal(right-68,top,menu_first/menu_rows+1);A3_字符(right-65,top+2,47);
+            decimal(right-30,top,(app_count+menu_rows-1)/menu_rows);
+            A3_字符(right-12,top+2,62);
+        }
+        又如果(launcher_len!=0) decimal(right,top,app_count);
+        又如果(!over_pin) A3_标签(right-138,top,local_label(转换(u8*,"输入拼音搜索"),转换(u8*,"Type to search")));
+        又如果(pinned(app_order[selection])) A3_标签(right-80,top,local_label(转换(u8*,"取消固定"),转换(u8*,"Unpin")));
+        否则 A3_标签(right-110,top,local_label(转换(u8*,"固定到 Dock"),转换(u8*,"Pin to Dock")));
+    }
+    如果(app_count==0) A3_标签(panel.x+24,panel.y+20,local_label(转换(u8*,"没有应用"),转换(u8*,"No apps")));
+    循环(u32 i=menu_first;i<app_count && i<menu_first+menu_rows;i++){
+        u32 id=app_order[i];
+        i32 x=panel.x+8,y=panel.y+8+i32(menu_first+menu_rows-1-i)*row;
+        A3矩形 cell=[x,y,panel.w-16,row];
+        如果(i==selection) A3_边框(&cell,8,1);
+        如果(id>=WINDOW_END){
+            设 f:FileInfo* = &files.items[id-WINDOW_END];
+            如果(row>=36){
+                如果((f->flags&IS_DIR)!=0) icon(FILES,x+14,y+row/2-16,假);
+                否则 icon(NOTES,x+14,y+row/2-16,假);
+            }
+            A3_短名称(x+62,y+row/2-12,f->name,cell.w-98);
+            A3_字符(x+cell.w-24,y+row/2-10,62);
+            继续;
+        }
+        如果(row>=36) icon(id,x+14,y+row/2-16,假);
+        如果(id>=PACKAGE_BASE) A3_短名称(x+62,y+row/2-12,apps[id].name,cell.w-116);
+        否则 A3_标签(x+62,y+row/2-12,apps[id].name);
+        i32 px=x+cell.w-42;
+        如果(row>=36){
+            如果(pinned(id)) icon(PIN_ICON,px,y+row/2-16,假);
+            否则 icon(ADD_ICON,px,y+row/2-16,假);
+        } 又如果(pinned(id)) A3_字符(px+11,y+row/2-10,42);
+        否则 A3_字符(px+11,y+row/2-10,43);
+    }
+};
+
+声明 draw_tile(id:u32,box:A3矩形*)->void {
+    i32 cx=box->x+box->w/2;
+    icon(id,cx-24,box->y+40,真);
+    如果(id>=PACKAGE_BASE) A3_短名称(cx-lower(48,apps[id].label_w/2),box->y+6,apps[id].name,96);
+    否则 A3_标签(cx-apps[id].label_w/2,box->y+6,apps[id].name);
+};
+
+声明 shortcuts(click:bool,now:u64)->void {
+    如果(settings.hide_tiles!=0) 返回;
+    循环(u32 id=0;id<CATALOG_END;id++){
+        如果(app_tile(id)==NO_TILE || (carrying && picked==id && origin==FROM_TILE)) 继续;
+        A3矩形 area;
+        tile_rect(app_tile(id),&area);
+        如果(click){
+            如果(A3_命中(&area,pointer_x,pointer_y)){pick(id,FROM_TILE,now);返回;}
+        } 否则 draw_tile(id,&area);
+    }
+};
+
+声明 drop_target()->u8 {
+    如果(pointer_y<BAR) 返回 NO_TILE;
+    i32 col=limit((pointer_x-8)/tile_w,0,columns-1);
+    i32 row=limit((canvas_h-pointer_y-6)/110,0,rows-1);
+    u8 tile=u8(col*16+row);
+    如果(!available(tile,picked)) 返回 NO_TILE;
+    A3矩形 box;
+    tile_rect(tile,&box);
+    循环(u32 i=0;i<depth;i++){
+        设 w:A3矩形* = &windows[layers[i]];
+        如果(A3_命中(w,pointer_x,pointer_y) ||
+           (box.x<w->x+w->w && box.x+box.w>w->x &&
+            box.y<w->y+w->h && box.y+box.h>w->y)) 返回 NO_TILE;
+    }
+    返回 tile;
+};
+
+声明 remove_target()->bool {
+    返回 origin==FROM_TILE && pointer_y>=8 && pointer_y<66 &&
+         pointer_x>=canvas_w/2-90 && pointer_x<canvas_w/2+90;
+};
+
+声明 draw_pick()->void {
+    如果(origin==FROM_TILE){
+        A3_填充(0,0,canvas_w,BAR,0);
+        A3矩形 bin=[canvas_w/2-90,8,180,58];
+        i32 edge=1;
+        如果(remove_target()) edge=3;
+        A3_边框(&bin,14,edge);
+        A3_标签(bin.x+30,25,local_label(转换(u8*,"移除快捷方式"),转换(u8*,"Remove icon")));
+    }
+    u8 target=drop_target();
+    如果(target!=NO_TILE){
+        A3矩形 box;
+        tile_rect(target,&box);
+        A3_边框(&box,12,1);
+        draw_tile(picked,&box);
+    } 又如果(!remove_target()){
+        icon(picked,limit(pointer_x+12,0,canvas_w-32),limit(pointer_y+8,0,canvas_h-32),假);
+    }
+};

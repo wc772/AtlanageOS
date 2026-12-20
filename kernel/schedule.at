@@ -1,0 +1,106 @@
+// BSP 负责轮转、内核调用与页表变动。动态任务的用户时间片可交给 AP。
+// 切换时不改动当前执行的内核栈；iretq 从替换后的返回帧装入目标 RSP。
+Trap kernel_frame;
+Process* running=空;
+usize cursor=0;
+u32 budget=0;
+易失 bool scheduling=假;
+易失 bool isolation_ok=假;
+易失 bool users_failed=假;
+
+声明 start_users(info:BootInfo*)->bool {
+    如果(!process_init()) 返回 假;
+    u64 begin=system_ticks;
+    不安全 {
+        硬件.关中断();
+        scheduling=真;
+        汇编("int 0x81");
+        硬件.开中断();
+    }
+    假如(!after_fault || samples<2 || tasks[ASHELL_PID-1].state!=WAIT_KEY ||
+         tasks[WINDOW_PID-1].state!=WAIT_FRAME){
+        如果(users_failed || system_ticks-begin>220) 返回 假;
+        boot_progress(info);
+        不安全 {硬件.停机();}
+    }
+    serial_value(转换(u8*,"AOS:USER_CS="),tasks[2].context.cs);
+    serial_value(转换(u8*,"AOS:PREEMPTIONS="),tasks[2].preemptions);
+    serial_value(转换(u8*,"AOS:IPC_ROUNDS="),samples);
+    serial_print(转换(u8*,"AOS:ASHELL_READY\r\n"));
+    serial_print(转换(u8*,"AOS:WINDOWS_READY\r\n"));
+    返回 !users_failed && tasks[2].root==0 && tasks[2].state==FAULTED;
+};
+
+声明 select_task(frame:Trap*)->bool {
+    如果(dual) collect_ap(假);
+    循环(usize i=0;i<TASK_COUNT;i++){
+        usize index=(cursor+i)%TASK_COUNT;
+        设 task:Process* = &tasks[index];
+        如果(task->state==SLEEPING && system_ticks>=task->until) task->state=READY;
+        如果(task->state!=READY) 继续;
+        如果(ap_task!=空 && ap_task->root==task->root) 继续;
+        如果(dual && index>=SERVICE_COUNT && !task->resume_bsp && ap_work==0 && ap_task==空){
+            dispatch_ap(task);继续;
+        }
+        task->resume_bsp=假;
+        cursor=(index+1)%TASK_COUNT;
+        running=task;
+        task->slices++;
+        内存.写64(kernel_tss+4,usize(&task_stacks[index][0])+KSTACK_SIZE);
+        内存.复制(frame,&task->context,布局.大小(Trap));
+        不安全 {硬件.写CR3(task->root);}
+        返回 真;
+    }
+    返回 假;
+};
+
+声明 dispatch_users(frame:Trap*)->void {
+    如果(!scheduling || running!=空) 返回;
+    内存.复制(&kernel_frame,frame,布局.大小(Trap));
+    budget=TASK_COUNT*2;
+    select_task(frame);
+};
+
+声明 switch_task(frame:Trap*,preempt:bool)->void {
+    设 old:Process* = running;
+    内存.复制(&old->context,frame,布局.大小(Trap));
+    如果(preempt) old->preemptions++;
+    running=空;
+    不安全 {硬件.写CR3(kernel_cr3);}
+    如果(old->state==EXITED || old->state==FAULTED){
+        usize before=free_count,owned=old->pages;
+        如果(old->owner==0){
+            循环(usize i=SERVICE_COUNT;i<TASK_COUNT;i++){
+                如果(tasks[i].owner==old->pid) owned+=tasks[i].pages;
+            }
+        }
+        bool thread=old->owner!=0;
+        如果(!release_task(old) || free_count!=before+owned){
+            users_failed=真;
+        } 又如果(thread){
+            serial_value(转换(u8*,"THREAD:FREE="),owned);
+        } 否则 {
+            serial_value(转换(u8*,"AOS:RECLAIMED="),owned);
+        }
+    }
+    budget--;
+    如果(!preempt && budget!=0 && select_task(frame)) 返回;
+    内存.复制(frame,&kernel_frame,布局.大小(Trap));
+};
+
+声明 user_fault(frame:Trap*)->void {
+    usize address=0;
+    不安全 {address=硬件.读CR2();}
+    serial_value(转换(u8*,"AOS:USER_FAULT_PID="),running->pid);
+    serial_value(转换(u8*,"AOS:USER_FAULT_PC="),frame->ip);
+    serial_value(转换(u8*,"AOS:USER_VECTOR="),frame->vector);
+    如果(frame->vector==14) serial_value(转换(u8*,"AOS:USER_ADDRESS="),address);
+    如果(running->pid==CHECK_PID && frame->vector==14 && frame->error==4 &&
+       address==USER_GUARD && running->preemptions!=0){
+        isolation_ok=真;
+    }
+    running->status=frame->vector;
+    running->state=FAULTED;
+    wake_peers(running->pid);
+    switch_task(frame,假);
+};

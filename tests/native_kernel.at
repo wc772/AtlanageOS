@@ -1,0 +1,16 @@
+不返回 段(".kernel") 声明 kernel_main(map:p,size:usize,stride:usize)->void {
+    不安全 {
+        硬件.关中断();
+        如果(map==空 || stride<40 || size<stride || size%stride!=0){
+            硬件.写端口32(0xf4,18);
+        }
+        设 text:u8* = 转换(u8*,"AOS:KERNEL_ENTRY\r\n");
+        假如(*text!=0){
+            假如((硬件.读端口8(0x3fd)&32)==0){ 硬件.暂停(); }
+            硬件.写端口8(0x3f8,*text);
+            text++;
+        }
+        硬件.写端口32(0xf4,16);
+        假如(真){ 硬件.停机(); }
+    }
+};

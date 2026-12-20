@@ -1,0 +1,140 @@
+// 仅窗口服务可提交画布。SYS_FRAME_WAIT 在同一次陷入内提交并阻塞，
+// 内核读取像素时进程无法改动它们，显存始终只映射在特权态。
+导入.文件("../runtime/theme.at");
+u32 palette[256],native_palette[256];
+u32 screen_w=0,screen_h=0;
+u32 display_width=0,display_height=0;
+u64 refresh_at=0;
+FrameUpdate submitted;
+bool vga_modes=假;
+
+声明 vga_read(index:u16)->u16 {
+    不安全 {硬件.写端口16(0x1ce,index);返回 硬件.读端口16(0x1cf);}
+};
+声明 vga_prepare(fb:Framebuffer*)->void {
+    如果(fb->base==0 || pci_read(1,0)!=0x11111234 ||
+       (pci_read(1,16)&0xfffffff0)!=fb->base || fb->base%PAGE_BYTES!=0 ||
+       vga_read(10)<127 || vga_read(3)!=32) 返回;
+    usize mapped=(fb->bytes+4095)&~usize(4095);
+    usize limit=CANVAS_W*CANVAS_H*4;
+    如果(mapped<limit && !map_range(fb->base+mapped,limit-mapped,DEVICE_RW)) 返回;
+    如果(fb->bytes<limit) fb->bytes=limit;
+    vga_modes=真;
+};
+声明 display_mode(w:usize,h:usize)->u64 {
+    如果(!vga_modes || power_info==空 || !((w==1280 && h==800) || (w==1600 && h==900) ||
+       (w==1920 && h==1080))) 返回 CALL_ERROR;
+    设 fb:Framebuffer* = &power_info->fb;
+    vga_reg(4,0);vga_reg(1,u16(w));vga_reg(2,u16(h));vga_reg(3,32);vga_reg(6,u16(w));vga_reg(4,0x41);
+    如果(vga_read(1)!=w || vga_read(2)!=h || vga_read(6)!=w){
+        vga_reg(4,0);vga_reg(1,u16(fb->width));vga_reg(2,u16(fb->height));
+        vga_reg(3,32);vga_reg(6,u16(fb->stride));vga_reg(4,0x41);
+        返回 CALL_ERROR;
+    }
+    fb->width=u32(w);fb->height=u32(h);fb->stride=u32(w);
+    display_init(fb);console_init(fb);
+    如果(pen_y>=rows){
+        内存.移动(&console_lines[0][0],&console_lines[pen_y+1-rows][0],rows*布局.大小(u16[121]));
+        pen_y=rows-1;
+    }
+    如果(pen_x>cols) pen_x=cols;
+    serial_value(转换(u8*,"VIDEO:WIDTH="),w);
+    返回 0;
+};
+
+声明 display_init(fb:Framebuffer*)->void {
+    display_width=fb->width;
+    display_height=fb->height;
+    screen_w=fb->width;
+    screen_h=fb->height;
+    如果(screen_w>CANVAS_W) screen_w=CANVAS_W;
+    如果(screen_h>CANVAS_H) screen_h=CANVAS_H;
+};
+
+声明 frame_submit(addr:usize,delay:u64)->bool {
+    如果(delay>100) 返回 假;
+    FrameUpdate next;
+    如果(addr!=0){
+        如果(!user_buffer(addr,布局.大小(FrameUpdate),假)) 返回 假;
+        内存.复制(&next,转换(p,addr),布局.大小(FrameUpdate));
+        如果(next.width==0 || next.height==0 || next.x>=screen_w || next.y>=screen_h ||
+           next.width>screen_w-next.x || next.height>screen_h-next.y ||
+           !user_buffer(next.pixels,usize(screen_w)*screen_h,假)) 返回 假;
+    }
+    内存.复制(&submitted,&next,布局.大小(FrameUpdate));
+    refresh_at=0;
+    如果(delay!=0) refresh_at=system_ticks+delay;
+    返回 真;
+};
+
+声明 blit_frame(fb:Framebuffer*,task:Process*)->void {
+    如果(submitted.pixels==0) 返回;
+    循环(u32 k=0;k<256;k++){
+        u32 rgb=theme_rgb(k,documents.settings[11]);
+        palette[k]=rgb;
+        如果(fb->format==0) rgb=((rgb&255)<<16)|(rgb&0xff00)|(rgb>>16);
+        native_palette[k]=rgb;
+    }
+    u32 end=submitted.y+submitted.height;
+    如果(!dual || submitted.height<128){blit_rows(fb,task,submitted.y,end);返回;}
+    不安全 {硬件.关中断();}
+    collect_ap(真);
+    split_y=submitted.y+submitted.height/2;
+    内存.屏障();
+    ap_work=1;
+    内存.屏障();
+    send_ipi(0x40f1);
+    不安全 {硬件.开中断();}
+    blit_rows(fb,task,submitted.y,split_y);
+    u64 t=clock_ticks();
+    假如(ap_work==1){
+        如果(clock_ticks()-t>4000000000){
+            serial_print(转换(u8*,"AOS:KERNEL_FAILED:AP_TIMEOUT\r\n"));halt_cpu();
+        }
+        不安全 {硬件.暂停();}
+    }
+    内存.屏障();
+    如果(ap_frames==1) serial_print(转换(u8*,"SMP:FRAME_OK\r\n"));
+};
+声明 blit_rows(fb:Framebuffer*,task:Process*,begin:u32,end:u32)->void {
+    u32 left=(fb->width-screen_w)/2,top=(fb->height-screen_h)/2;
+    循环(u32 y=begin;y<end;y++){
+        usize pos=submitted.pixels-USER_BASE+y*screen_w+submitted.x;
+        设 dst:u32* = 转换(u32*,fb->base)+usize(top+y)*fb->stride+left+submitted.x;
+        u32 rest=submitted.width;
+        假如(rest!=0){
+            u32 offset=u32(pos%PAGE_BYTES),span=PAGE_BYTES-offset;
+            如果(span>rest) span=rest;
+            设 src:u8* = 转换(u8*,*user_leaf(task,pos/PAGE_BYTES)&PTE_ADDR)+offset;
+            循环(u32 i=0;i<span;i++){
+                u32 color=native_palette[src[i]];
+                内存.易失写32(dst+i,color);
+                如果(gpu_enabled) gpu_pixels[pos-(submitted.pixels-USER_BASE)+i]=palette[src[i]];
+            }
+            rest-=span;
+            dst+=span;
+            pos+=span;
+        }
+    }
+};
+
+// 每次只交付一个事件。渲染被时钟抢占时回到空闲等待，期间键鼠继续入队。
+声明 display_event(fb:Framebuffer*,event:u64)->bool {
+    设 task:Process* = &tasks[WINDOW_PID-1];
+    如果(task->state!=WAIT_FRAME) 返回 假;
+    u64 begin=system_ticks;
+    不安全 {
+        硬件.关中断();
+        task->context.rax=event;
+        task->state=READY;
+        汇编("int 0x81");
+        假如((task->state==READY || task->state==WAIT_CONSOLE) && system_ticks-begin<100){
+            汇编("sti\nhlt\ncli");
+        }
+        硬件.开中断();
+    }
+    如果(task->state!=WAIT_FRAME) 返回 假;
+    blit_frame(fb,task);
+    如果(submitted.pixels!=0) gpu_present(submitted.x,submitted.y,submitted.width,submitted.height);
+    返回 真;
+};

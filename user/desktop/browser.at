@@ -1,0 +1,114 @@
+// 请求由 Ashell 异步处理。地址栏只接收可打印 ASCII，响应按 UTF-8 纯文本绘制。
+BrowserPage browser;
+A3输入框 document;
+A3控件 viewport;
+u32 address_len=0;
+bool loading=假,web_error=假;
+
+u8 web_history[16][256];
+i32 web_count=0,web_index=-1;
+声明 web_load(index:i32)->void {
+    如果(loading || index>=web_count || index< -1) 返回;
+    如果(index>=0){
+        内存.复制(browser.url,web_history[index],256);
+        address_len=0;假如(address_len<255 && browser.url[address_len]!=0){address_len++;}
+    }
+    如果(address_len==0) 返回;
+    loading=request(SYS_BROWSER,usize(&browser),0)==0;
+    web_error=!loading;invalidate(WEB);
+    如果(!loading) 返回;
+    如果(index>=0){web_index=index;返回;}
+    如果(web_index>=0){
+        u32 j=0;
+        假如(j<address_len && browser.url[j]==web_history[web_index][j]){j++;}
+        如果(j==address_len && web_history[web_index][j]==0) 返回;
+    }
+    如果(web_index==15){内存.移动(web_history[0],web_history[1],15*256);web_index--;}
+    web_index++;web_count=web_index+1;
+    内存.复制(web_history[web_index],browser.url,256);
+};
+u32 link_index=0;
+声明 follow_link()->void {
+    如果(loading || web_index<0 || link_index>=browser.link_count) 返回;
+    设 url:u8* = web_history[web_index];
+    设 path:u8* = browser.links[link_index];
+    u32 n=0,k=0;
+    如果(url[4]==58 && url[5]==47 && url[6]==47) n=7;
+    如果(url[5]==58 && url[6]==47 && url[7]==47) n=8;
+    假如(n<255 && url[n]!=0 && url[n]!=47){n++;}
+    假如(k<255 && path[k]!=0){k++;}
+    如果(n+k>255 || *path!=47) 返回;
+    内存.复制(browser.url,url,n);内存.复制(browser.url+n,path,k+1);address_len=n+k;
+    web_load(-1);
+};
+声明 browser_key(key:u64)->void {
+    如果(loading) 返回;
+    如果(key==KEY_END){follow_link();返回;}
+    如果(key==10 && address_len>0){
+        web_load(-1);
+    } 又如果(key==KEY_LEFT && web_index>0){web_load(web_index-1);
+    } 又如果(key==KEY_RIGHT && web_index+1<web_count){web_load(web_index+1);
+    } 又如果(key==KEY_HOME && web_index>=0){web_load(web_index);
+    } 又如果(key==8 && address_len>0){
+        address_len--;browser.url[address_len]=0;
+    } 又如果(key==KEY_DELETE){
+        browser.url[0]=0;address_len=0;
+    } 又如果(key==KEY_UP || key==KEY_DOWN){
+        i32 count=A3_输入框布局(&document,upper(1,viewport.box.w/10));
+        i32 row=0;
+        假如(row+1<count && document.starts[row+1]<=document.caret){row++;}
+        如果(key==KEY_DOWN) row=lower(count-1,row+1);
+        否则 row=upper(0,row-1);
+        document.caret=document.starts[row];document.first=row;
+    } 又如果(key>=33 && key<=126 && address_len<255){
+        browser.url[address_len++]=u8(key);browser.url[address_len]=0;
+    }
+    invalidate(WEB);
+};
+声明 browser_tick()->void {
+    如果(!loading) 返回;
+    u64 status=request(SYS_BROWSER,usize(&browser),1);
+    如果(status==1) 返回;
+    loading=假;
+    web_error=status!=0;
+    如果(!web_error){
+        内存.清零(&document,布局.大小(A3输入框));
+        link_index=0;document.count=i32(browser.length);
+        内存.复制(document.text,browser.text,browser.length);
+    }
+    如果(web_error) notify(NOTICE_FAILED);否则 notify(NOTICE_BROWSER);
+    如果(visible(WEB)) invalidate(WEB);
+};
+声明 browser_panel(w:A3矩形*,click:bool)->void {
+    i32 left=w->x+20,top=w->y+w->h-100;
+    如果(action(w->x+w->w-94,top,74,转换(u8*,"Go"),20,click)){browser_key(10);返回;}
+    如果(action(w->x+w->w-94,w->y+14,34,转换(u8*,"^"),10,click)){browser_key(KEY_UP);返回;}
+    如果(action(w->x+w->w-56,w->y+14,34,转换(u8*,"v"),10,click)){browser_key(KEY_DOWN);返回;}
+    如果(web_index>0 && action(left+84,w->y+14,36,转换(u8*,"<"),10,click)){browser_key(KEY_LEFT);返回;}
+    如果(web_index+1<web_count && action(left+126,w->y+14,36,转换(u8*,">"),10,click)){browser_key(KEY_RIGHT);返回;}
+    如果(web_index>=0 && w->w>=384 && action(left+168,w->y+14,92,local_label(转换(u8*,"刷新"),转换(u8*,"Reload")),60,click)){browser_key(KEY_HOME);返回;}
+    i32 extra=0;
+    如果(!loading && !web_error && browser.link_count!=0 && w->h>240){
+        extra=42;
+        i32 y=w->y+58;
+        如果(action(left,y,36,转换(u8*,"<"),10,click)){
+            link_index=(link_index+browser.link_count-1)%browser.link_count;invalidate(WEB);返回;
+        }
+        如果(action(left+42,y,36,转换(u8*,">"),10,click)){
+            link_index=(link_index+1)%browser.link_count;invalidate(WEB);返回;
+        }
+        A3矩形 link=[left+84,y,w->w-124,34];
+        如果(click){如果(A3_命中(&link,pointer_x,pointer_y)) follow_link();返回;}
+        A3_边框(&link,8,1);A3_短名称(link.x+10,y+6,browser.links[link_index],link.w-20);
+    }
+    如果(click) 返回;
+    A3矩形 box=[left,top,w->w-124,34];
+    A3_边框(&box,8,1);
+    i32 start=upper(0,i32(address_len)-(box.w-22)/10);
+    如果(address_len==0) A3_标签(left+10,top+5,转换(u8*,"http://"));
+    否则 A3_标签(left+10,top+5,browser.url+start);
+    如果(loading){A3_标签(left,top-44,转换(u8*,"Loading..."));返回;}
+    如果(web_error){A3_标签(left,top-44,转换(u8*,"Ashell busy"));返回;}
+    A3_矩形(&viewport.box,left,w->y+62+extra,w->w-40,w->h-176-extra);
+    A3_输入框绘制(&document,&viewport,转换(u8*,"HTTP / Text"));
+};

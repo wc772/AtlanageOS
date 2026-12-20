@@ -1,0 +1,25 @@
+// 动态进程的 AUI3 面板：左下原点，360×234。按钮事件编号从 1 开始。
+导入.文件("app.at");
+AppPanel panel;
+声明 A3_开始面板()->void {内存.清零(&panel,布局.大小(AppPanel));};
+声明 A3_面板项(x:u32,y:u32,width:u32,label:u8*,kind:u32)->u32 {
+    如果(panel.count>=8) terminate(80);
+    设 item:PanelItem* = &panel.items[panel.count];
+    item->x=x;item->y=y;item->width=width;item->kind=kind;
+    循环(usize i=0;label[i]!=0;i++){
+        如果(i>=63) terminate(81);
+        item->label[i]=label[i];
+    }
+    panel.count++;返回 panel.count;
+};
+声明 A3_提交面板()->void {
+    如果(request(SYS_PANEL,usize(&panel),0)!=0) terminate(82);
+};
+声明 A3_等待按钮()->u64 {
+    假如(真){
+        u64 result=request(SYS_ACTION,0,0);
+        如果(result!=0) 返回 result;
+        request(SYS_SLEEP,3,0);
+    }
+    返回 0;
+};

@@ -1,0 +1,9 @@
+/build/
+/volumes/
+/toolchain/.atcache/
+__pycache__/
+!/toolchain/AT-V2.exe
+!/toolchain/atl_rt.obj
+!/toolchain/atl_rt_boot.obj
+!/arch/x86_64/ap.asm
+!/user/ime/*.txt

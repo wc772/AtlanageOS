@@ -1,0 +1,50 @@
+导入.文件("../runtime/app.at");
+
+u64 shared_count=0,guard=0;
+声明 cpu_number()->u32 {
+    u32 regs[4];
+    不安全 {硬件.CPUID(1,0,regs);}
+    返回 regs[1]>>24;
+};
+不返回 声明 count_worker(tag:usize)->void {
+    循环(usize k=0;k<128;k++){
+        mutex_lock(&guard);
+        shared_count++;
+        mutex_unlock(&guard);
+        如果(k%32==0) request(SYS_SLEEP,1,0);
+    }
+    terminate(tag);
+};
+
+入口 不返回 声明 sample_main()->void {
+    u32 first=cpu_number();
+    u8 arg[64];
+    如果(request(SYS_ARGUMENT,usize(arg),0)!=0 ||
+       request(SYS_FRAME_WAIT,0,0)!=CALL_ERROR || request(SYS_POWER,1,0)!=CALL_ERROR ||
+       request(SYS_SEND,1,1)!=CALL_ERROR || request(SYS_PREFERENCES,usize(arg),1)!=CALL_ERROR)
+        terminate(9);
+    print_text(转换(u8*,"Hello from PID "));
+    print_int(i64(request(SYS_SELF,0,0)));
+    print_text(转换(u8*,"\n"));
+    如果(arg[0]==109){
+        u32 next=cpu_number();
+        循环(u32 attempt=0;attempt<5 && first==next;attempt++){
+            request(SYS_SLEEP,1,0);
+            first=cpu_number();
+            request(SYS_TICKS,0,0);
+            next=cpu_number();
+        }
+        print_text(转换(u8*,"User cores: "));print_int(first);
+        print_text(转换(u8*," -> "));print_int(next);print_text(转换(u8*,"\n"));
+    }
+    如果(arg[0]==116){
+        usize a=request(SYS_THREAD,usize(&count_worker),11);
+        usize b=request(SYS_THREAD,usize(&count_worker),22);
+        如果(a>TASK_COUNT || b>TASK_COUNT || a==b || request(SYS_JOIN,a,0)!=11 ||
+           request(SYS_JOIN,b,0)!=22 || shared_count!=256 || request(SYS_JOIN,a,0)!=CALL_ERROR) terminate(10);
+        print_text(转换(u8*,"Joined 2 threads: "));
+        print_int(i64(shared_count));print_text(转换(u8*,"\n"));
+    }
+    如果(arg[0]==119) request(SYS_SLEEP,500,0);
+    terminate(0);
+};

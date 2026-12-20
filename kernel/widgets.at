@@ -1,0 +1,97 @@
+声明 small_logo(fb:Framebuffer*,x:u32,y:u32)->void {
+    循环(i32 j=0;j<21;j++){
+        循环(i32 i=0;i<66;i++){
+            u32 a=0;
+            循环(i32 k=0;k<16;k++){
+                如果(logo_sample(16*i+4*(k%4)+2,16*j+4*(k/4)+2)) a++;
+            }
+            pixel(fb,x+u32(i),y+u32(j),a*255/16);
+        }
+    }
+};
+
+声明 draw_uptime(fb:Framebuffer*,seconds:u64)->void {
+    u32 y=34;
+    如果(fb->height>=320) y=fb->height/2-86;
+    u64 hours=seconds/3600;
+    u32 count=2;
+    假如(hours>=100){count++;hours=hours/10;}
+    u32 left=fb->width/2-((count+4)*30+32)/2;
+    u64 value=seconds/3600*10000+(seconds/60%60)*100+seconds%60;
+    u32 x=left+(count+4)*30+32;
+    循环(u32 i=0;i<count+6;i++){
+        u32 digit=10,w=16;
+        如果(i!=2 && i!=5){
+            digit=u32(value%10);
+            value=value/10;
+            w=30;
+        }
+        x-=w;
+        // 每个字符一次写入，包含黑底；更新时无需先擦除整个时间区域。
+        循环(u32 line=0;line<64;line++){
+            循环(u32 col=0;col<w;col++){
+                u32 j=col+(32-w)/2;
+                u64 bits=clock_masks[digit*128+line*2+j/16];
+                pixel(fb,x+col,y+line,u32((bits>>(4*(j%16)))&15)*17);
+            }
+        }
+    }
+};
+
+声明 stat_icons(fb:Framebuffer*,left:u32,top:u32)->void {
+    循环(u32 y=0;y<18;y++){
+        循环(u32 x=0;x<20;x++){
+            bool edge=x==0 || x==19;
+            如果(y>=3 && y<=13 && (edge || y==3 || y==13 ||
+               (y>=6 && y<=10 && x>=3 && x<=16 && (x-3)%5<4)) ||
+               (y==15 && x%3==1 && x<19)) pixel(fb,left+x,top+7+y,255);
+            如果((y<=12 && (edge || y==0 || y==12)) ||
+               (y>=13 && y<16 && (x==9 || x==10)) ||
+               (y==16 && x>=5 && x<=14)) pixel(fb,left+x,top+51+y,255);
+        }
+    }
+};
+
+声明 key_hint(fb:Framebuffer*,left:u32,top:u32,key:u8*,caption:u32)->void {
+    循环(u32 y=0;y<26;y++){
+        循环(u32 x=0;x<42;x++){
+            u32 dx=x,dy=y;
+            如果(dx>20) dx=41-dx;
+            如果(dy>12) dy=25-dy;
+            如果(dx>5) dx=5;
+            如果(dy>5) dy=5;
+            u32 r=(5-dx)*(5-dx)+(5-dy)*(5-dy);
+            如果(r>=20 && r<=30) pixel(fb,left+x,top+3+y,205);
+        }
+    }
+    如果(caption==LABEL_BACK){
+        draw_text(fb,key,left+6,top+6);
+        label(fb,caption,left+72,top);
+    } 否则 {
+        draw_text(fb,key,left+11,top+6);
+        label(fb,caption,left+90,top);
+    }
+};
+
+声明 show_logs(info:BootInfo*,margin:u32)->void {
+    设 fb:Framebuffer* = &info->fb;
+    u32 cx=fb->width/2,rows=0;
+    循环(u32 pos=0;pos<info->log_bytes;pos++){
+        如果(info->log[pos]==10) rows++;
+    }
+    label(fb,LABEL_LOGS,cx,margin);
+    u32 top=margin+48,space=fb->height-margin-40-top;
+    u32 step=space/rows;
+    如果(step>26) step=26;
+    如果(step<18) step=18;
+    u32 line=0;
+    循环(pos=0;pos<info->log_bytes;pos++){
+        如果(info->log[pos]!=10) 继续;
+        如果(rows*step<=space){
+            draw_text(fb,info->log+line,cx-120,top);
+            top+=step;
+        }
+        rows--;
+        line=pos+1;
+    }
+};

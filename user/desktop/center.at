@@ -1,0 +1,119 @@
+// 只保存当前登录会话的事件编号和时间，不引用可变的文件缓冲区。
+u32 news[12],news_count=0,news_page=0;
+u64 news_time[12],toast_until=0;
+bool unread=假;
+u64 timer_end=0;
+u32 timer_minutes=5;
+
+声明 notice_text(kind:u32)->u8* {
+    如果(kind==NOTICE_SAVED) 返回 local_label(转换(u8*,"文件已保存"),转换(u8*,"File saved"));
+    如果(kind==NOTICE_TRASH) 返回 local_label(转换(u8*,"已移到回收站"),转换(u8*,"Moved to trash"));
+    如果(kind==NOTICE_RESTORE) 返回 local_label(转换(u8*,"文件已还原"),转换(u8*,"File restored"));
+    如果(kind==NOTICE_SHOT) 返回 local_label(转换(u8*,"截图已保存"),转换(u8*,"Screenshot saved"));
+    如果(kind==NOTICE_INSTALL) 返回 local_label(转换(u8*,"应用已安装"),转换(u8*,"App installed"));
+    如果(kind==NOTICE_REMOVE) 返回 local_label(转换(u8*,"应用已卸载"),转换(u8*,"App removed"));
+    如果(kind==NOTICE_THEME) 返回 local_label(转换(u8*,"主题已更改"),转换(u8*,"Theme changed"));
+    如果(kind==NOTICE_BROWSER) 返回 local_label(转换(u8*,"页面已加载"),转换(u8*,"Page loaded"));
+    如果(kind==NOTICE_MOVED) 返回 local_label(转换(u8*,"文件操作完成"),转换(u8*,"File action done"));
+    如果(kind==NOTICE_TIMER) 返回 local_label(转换(u8*,"专注计时结束"),转换(u8*,"Focus timer ended"));
+    返回 local_label(转换(u8*,"操作失败"),转换(u8*,"Action failed"));
+};
+
+声明 notify(kind:u32)->void {
+    如果(news_count<12) news_count++;
+    循环(u32 i=news_count-1;i>0;i--){news[i]=news[i-1];news_time[i]=news_time[i-1];}
+    news[0]=kind;news_time[0]=wall_time;news_page=0;
+    unread=overlay!=NEWS_PANEL;
+    如果((settings.layout&QUIET)==0 && unread) toast_until=request(SYS_TICKS,0,0)+240;
+    redraw();
+};
+声明 center_tick(now:u64)->void {
+    如果(timer_end!=0 && now>=timer_end){timer_end=0;notify(NOTICE_TIMER);}
+    如果(toast_until!=0 && now>=toast_until){toast_until=0;redraw();}
+};
+声明 toast(click:bool)->bool {
+    如果(toast_until==0 || news_count==0 || menu || tray || overlay!=0 || carrying || dragging) 返回 假;
+    A3矩形 box=[canvas_w-302,BAR+12,288,58];
+    如果(click){
+        如果(!A3_命中(&box,pointer_x,pointer_y)) 返回 假;
+        toast_until=0;redraw();
+        如果(pointer_x<box.x+244) show_panel(NEWS_PANEL);
+        返回 真;
+    }
+    surface(&box,13,1);
+    A3_填充(box.x+12,box.y+14,4,30,89);
+    A3_标签(box.x+26,box.y+17,notice_text(news[0]));
+    A3_字符(box.x+256,box.y+19,120);
+    返回 假;
+};
+
+声明 news_clear()->void {news_count=0;news_page=0;unread=假;toast_until=0;redraw();};
+声明 flag_toggle(flag:u8)->void {
+    settings.layout^=flag;write_settings();
+    如果((settings.layout&QUIET)!=0) toast_until=0;
+    redraw();
+};
+声明 news_open(kind:u32)->void {
+    show_panel(0);
+    如果(kind==NOTICE_TRASH) launch(TRASH);
+    又如果(kind==NOTICE_THEME || kind==NOTICE_TIMER) open_tools();
+    又如果(kind==NOTICE_INSTALL || kind==NOTICE_REMOVE){managing=真;launch(PC);}
+    又如果(kind==NOTICE_BROWSER) launch(WEB);
+    否则 launch(FILES);
+};
+声明 center_panel(click:bool)->void {
+    i32 w=lower(374,canvas_w-20),h=lower(532,canvas_h-BAR-20);
+    h=lower(h,216+46*upper(2,i32(news_count)));
+    A3矩形 panel=[canvas_w-w-10,BAR+10-slide,w,h];
+    i32 x=panel.x+16,y=panel.y+h-46,r=panel.x+w-16;
+    如果(click && !A3_命中(&panel,pointer_x,pointer_y)){show_panel(0);返回;}
+    如果(!click){
+        surface(&panel,16,1);
+        A3_标签(x+4,y,local_label(转换(u8*,"通知中心"),转换(u8*,"Notifications")));
+    }
+    如果(action(r-88,y-4,88,local_label(转换(u8*,"清空"),转换(u8*,"Clear")),40,click)){news_clear();返回;}
+    设 quiet:u8* = local_label(转换(u8*,"勿扰关闭"),转换(u8*,"DND off"));
+    如果((settings.layout&QUIET)!=0) quiet=local_label(转换(u8*,"勿扰开启"),转换(u8*,"DND on"));
+    如果(action(x,y-50,116,quiet,80,click)){flag_toggle(QUIET);返回;}
+    如果(action(r-118,y-50,118,local_label(转换(u8*,"日历"),转换(u8*,"Calendar")),40,click)){show_panel(0);launch(CALENDAR);返回;}
+    i32 cap=upper(0,(h-210)/46);
+    如果(news_page>=news_count) news_page=0;
+    如果(news_count==0 && !click && h>=252) A3_标签(x+4,y-104,local_label(转换(u8*,"没有新通知"),转换(u8*,"No notifications")));
+    循环(u32 i=news_page;i<news_count && i<news_page+u32(cap);i++){
+        A3矩形 cell=[x,y-102-46*i32(i-news_page),r-x,40];
+        如果(click){
+            如果(!A3_命中(&cell,pointer_x,pointer_y)) 继续;
+            如果(pointer_x<r-34) news_open(news[i]);
+            否则 {
+                news_count--;
+                假如(i<news_count){news[i]=news[i+1];news_time[i]=news_time[i+1];i++;}
+                redraw();
+            }
+            返回;
+        }
+        A3_边框(&cell,8,1);
+        A3_标签(x+12,cell.y+8,notice_text(news[i]));
+        draw_minutes(r-100,cell.y+8,news_time[i]);
+        A3_字符(r-24,cell.y+10,120);
+    }
+    如果(h<218) 返回;
+    i32 b=panel.y+14;
+    如果(action(x,b+44,44,转换(u8*,"<"),10,click)){news_page=u32(upper(0,i32(news_page)-cap));redraw();返回;}
+    如果(action(x+50,b+44,44,转换(u8*,">"),10,click)){如果(news_page+u32(cap)<news_count) news_page+=u32(cap);redraw();返回;}
+    如果(!click){
+        decimal(r,b+49,today_day);A3_字符(r-34,b+51,47);decimal(r-38,b+49,today_month);
+        A3_字符(r-72,b+51,47);decimal(r-76,b+49,today_year);
+    }
+    如果(timer_end==0){
+        如果(action(x,b,44,转换(u8*,"-"),10,click)){如果(timer_minutes>1) timer_minutes--;redraw();返回;}
+        如果(action(x+118,b,44,转换(u8*,"+"),10,click)){如果(timer_minutes<90) timer_minutes++;redraw();返回;}
+        如果(!click){decimal(x+86,b+5,timer_minutes);A3_字符(x+90,b+7,109);}
+        如果(action(r-100,b,100,local_label(转换(u8*,"专注"),转换(u8*,"Focus")),40,click)){
+            timer_end=request(SYS_TICKS,0,0)+timer_minutes*6000;redraw();返回;
+        }
+    } 否则 {
+        u64 now=request(SYS_TICKS,0,0);
+        如果(!click && now<timer_end) uptime(x+4,b+6,(timer_end-now+99)/100);
+        如果(action(r-100,b,100,local_label(转换(u8*,"停止"),转换(u8*,"Stop")),40,click)){timer_end=0;redraw();}
+    }
+};

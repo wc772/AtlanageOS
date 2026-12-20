@@ -1,0 +1,24 @@
+// 每个只读资源扇区含两个字形。在本进程内保留 128 个扇区，缓存标签从 1 起算。
+u8 glyph_cache[128][512];
+u32 glyph_tags[128];
+
+声明 A3_字形资源(cp:u32)->u8* {
+    u32 lo=0,hi=IME_GLYPHS;
+    假如(lo<hi){
+        u32 mid=(lo+hi)/2;
+        如果(ime_codes[mid]<cp) lo=mid+1;
+        否则 hi=mid;
+    }
+    如果(lo==IME_GLYPHS || ime_codes[lo]!=cp) 返回 空;
+    u32 block=lo/2,slot=block%128;
+    设 data:u8* = glyph_cache[slot];
+    如果(glyph_tags[slot]!=block+1){
+        glyph_tags[slot]=0;
+        如果(load_glyph_block(block,data)!=0) 返回 空;
+        glyph_tags[slot]=block+1;
+    }
+    data+=(lo%2)*256;
+    如果(内存.读16(data)!=cp || 内存.读16(data+2)!=1) 返回 空;
+    返回 data+16;
+};
+

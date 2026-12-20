@@ -1,0 +1,31 @@
+// EFI 事件只在启动服务有效时存在。回调只更新小球，不分配内存或写日志。
+p animation_timer=空;
+
+调用约定(efiapi) 声明 animate(event:p,context:p)->void {
+    设 info:BootInfo* = context;
+    orbit_frame(&info->fb,orbit_phase(splash_ms(info)),0,假);
+};
+
+声明 start_animation(boot:BootServices*,info:BootInfo*)->void {
+    splash_init(&info->fb);
+    u64 begin=clock_ticks();
+    u64 result=boot->stall(10000);
+    u64 rate=(clock_ticks()-begin)/10;
+    如果(result!=0 || rate<1000 || rate>20000000) rate=1000000;
+    info->ticks_per_ms=rate;
+    info->splash_start=clock_ticks();
+    animate(空,info);
+    // EVT_TIMER | EVT_NOTIFY_SIGNAL，TPL_CALLBACK；周期以 100ns 为单位。
+    p event=空;
+    如果(boot->create_event(0x80000200,8,&animate,info,&event)==0){
+        如果(boot->set_timer(event,1,160000)==0) animation_timer=event;
+        否则 boot->close_event(event);
+    }
+};
+
+声明 stop_animation(boot:BootServices*)->void {
+    如果(animation_timer!=空){
+        boot->close_event(animation_timer);
+        animation_timer=空;
+    }
+};

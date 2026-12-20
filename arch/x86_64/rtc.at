@@ -1,0 +1,38 @@
+声明 cmos_read(index:u8)->u8 {
+    不安全 {
+        硬件.写端口8(0x70,index);
+        返回 硬件.读端口8(0x71);
+    }
+};
+
+声明 rtc_number(value:u32,mode:u8)->u32 {
+    如果((mode&4)!=0) 返回 value;
+    如果((value&15)>9) 返回 255;
+    返回 (value>>4)*10+(value&15);
+};
+
+// 更新窗口中不在中断门内自旋，由桌面稍后重新采样。
+声明 rtc_minutes()->u64 {
+    u8 mode=cmos_read(11);
+    如果((mode&128)!=0 || (cmos_read(10)&128)!=0) 返回 CALL_ERROR;
+    u8 before=cmos_read(0),raw=cmos_read(4);
+    u32 minute=rtc_number(cmos_read(2),mode);
+    如果(before!=cmos_read(0) || (cmos_read(10)&128)!=0 || minute>=60) 返回 CALL_ERROR;
+    u32 hour=rtc_number(raw&127,mode);
+    如果((mode&2)==0){
+        如果(hour==0 || hour>12) 返回 CALL_ERROR;
+        hour=hour%12;
+        如果((raw&128)!=0) hour+=12;
+    } 又如果(hour>=24 || (raw&128)!=0) 返回 CALL_ERROR;
+    返回 hour*60+minute;
+};
+
+声明 rtc_date()->u64 {
+    u8 mode=cmos_read(11),sec=cmos_read(0);
+    u64 minute=rtc_minutes();
+    u32 day=rtc_number(cmos_read(7),mode),month=rtc_number(cmos_read(8),mode);
+    u32 year=rtc_number(cmos_read(9),mode);
+    如果(sec!=cmos_read(0) || (cmos_read(10)&128)!=0 || minute>=1440 ||
+       day<1 || day>31 || month<1 || month>12 || year>=100) 返回 CALL_ERROR;
+    返回 (u64(year+2000)<<32)|(u64(month)<<24)|(u64(day)<<16)|minute;
+};

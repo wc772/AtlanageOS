@@ -1,0 +1,59 @@
+// 只接受本项目 x86_64-none 链接器使用的 Native PE32+ 子集。
+紧凑 C结构 Directory { rva:u32; bytes:u32; };
+紧凑 C结构 PeHeader {
+    signature:u32; machine:u16; section_count:u16; coff:u8[12];
+    optional_bytes:u16; flags:u16;
+    magic:u16; prefix:u8[14]; entry:u32; code:u32; preferred:u64;
+    section_align:u32; file_align:u32; versions:u8[16];
+    image_bytes:u32; header_bytes:u32; checksum:u32; subsystem:u16;
+    rest:u8[38]; dir_count:u32; dirs:Directory[16];
+};
+紧凑 C结构 Section {
+    name:u8[8]; size:u32; rva:u32; raw_bytes:u32; raw:u32;
+    unused:u8[12]; flags:u32;
+};
+编译期断言(布局.大小(PeHeader)==264);
+编译期断言(布局.偏移(PeHeader,dirs)==24+112);
+编译期断言(布局.大小(Section)==40);
+
+声明 pe_header(file:u8*,length:usize)->PeHeader* {
+    如果(length<64 || 内存.读16(file)!=0x5a4d) 返回 空;
+    usize offset=内存.读32(file+60);
+    如果(offset<64 || offset+布局.大小(PeHeader)>length) 返回 空;
+    设 pe:PeHeader* = 转换(PeHeader*,file+offset);
+    如果(pe->signature!=0x4550 || pe->machine!=0x8664 ||
+       pe->optional_bytes!=240 || pe->magic!=0x20b || pe->subsystem!=1 ||
+       (pe->flags&0x2003)!=2 || pe->dir_count!=16 ||
+       pe->section_count==0 || pe->section_count>32 ||
+       pe->section_align!=PAGE_BYTES || pe->file_align!=512 ||
+       pe->image_bytes==0 || pe->image_bytes>IMAGE_LIMIT || pe->image_bytes%PAGE_BYTES!=0 ||
+       pe->header_bytes<offset+布局.大小(PeHeader)+pe->section_count*40 ||
+       pe->header_bytes>length || pe->header_bytes>pe->image_bytes ||
+       pe->header_bytes%512!=0) 返回 空;
+    // 不提供 DLL 导入、TLS、延迟导入等运行时服务。
+    循环(u32 d=0;d<16;d++){
+        如果(d!=3 && d!=5 && d!=6 && (pe->dirs[d].rva!=0 || pe->dirs[d].bytes!=0)) 返回 空;
+    }
+    usize fix=pe->dirs[5].rva,fix_bytes=pe->dirs[5].bytes;
+    如果(fix_bytes<10 || fix+fix_bytes>pe->image_bytes) 返回 空;
+    设 sections:Section* = 转换(Section*,pe+1);
+    usize file_end=pe->header_bytes,mem_end=pe->header_bytes;
+    bool executable=假,has_fixups=假;
+    循环(u32 i=0;i<pe->section_count;i++){
+        设 s:Section* = &sections[i];
+        usize start=s->rva,raw=s->raw,span=s->size;
+        如果(start%PAGE_BYTES!=0 || start<mem_end || span==0 ||
+           start+span>pe->image_bytes) 返回 空;
+        mem_end=start+span;
+        如果(s->raw_bytes==0) 继续;
+        如果(raw<file_end || raw%512!=0 || s->raw_bytes%512!=0 ||
+           raw+s->raw_bytes>length) 返回 空;
+        file_end=raw+s->raw_bytes;
+        如果(span>s->raw_bytes) span=s->raw_bytes;
+        如果(start<=pe->entry && pe->entry<start+span && (s->flags&0x20000000)!=0)
+            executable=真;
+        如果(start<=fix && fix+fix_bytes<=start+span) has_fixups=真;
+    }
+    如果(!executable || !has_fixups) 返回 空;
+    返回 pe;
+};

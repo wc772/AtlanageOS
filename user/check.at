@@ -1,0 +1,11 @@
+导入.文件("../runtime/user.at");
+
+// 一次性隔离自检：不主动让出 CPU，等待时钟抢占，再触发私有栈保护页异常。
+入口 不返回 声明 check_main()->void {
+    如果(request(SYS_SELF,0,0)!=CHECK_PID || request(0,0,0)!=CALL_ERROR ||
+       request(SYS_SEND,99,0)!=CALL_ERROR || request(SYS_KEY,0,0)!=CALL_ERROR ||
+       request(SYS_DISPLAY,0,0)!=CALL_ERROR || request(SYS_FRAME_WAIT,0,0)!=CALL_ERROR ||
+       request(SYS_TYPE,10,0)!=CALL_ERROR || request(SYS_RECYCLE,0,1)!=CALL_ERROR) terminate(5);
+    假如(request(SYS_PREEMPTIONS,0,0)==0){内存.编译屏障();}
+    terminate(内存.易失读64(转换(p,0x80003f7000)));
+};

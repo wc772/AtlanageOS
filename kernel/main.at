@@ -1,0 +1,123 @@
+导入.文件("../arch/x86_64/serial.at");
+导入.文件("../runtime/calls.at");
+导入.文件("../boot/handoff.at");
+导入.文件("../drivers/splash.at");
+导入.文件("handoff.at");
+导入.文件("pages.at");
+导入.文件("heap.at");
+导入.文件("../arch/x86_64/paging.at");
+导入.文件("../arch/x86_64/tables.at");
+导入.文件("../arch/x86_64/irq.at");
+导入.文件("../arch/x86_64/rtc.at");
+导入.文件("../arch/x86_64/traps.at");
+导入.文件("../boot/pe_header.at");
+导入.文件("../drivers/block.at");
+预处理.有 USER_BASE 0x8000000000
+导入.文件("files.at");
+导入.文件("../drivers/repository.at");
+导入.文件("../drivers/pci.at");
+导入.文件("../drivers/usb.at");
+导入.文件("../drivers/storage.at");
+导入.文件("../drivers/audio.at");
+导入.文件("../drivers/power.at");
+导入.文件("../drivers/ethernet.at");
+导入.文件("process.at");
+导入.文件("schedule.at");
+导入.文件("console.at");
+导入.文件("display.at");
+导入.文件("../drivers/gpu.at");
+导入.文件("../arch/x86_64/smp.at");
+导入.文件("syscalls.at");
+导入.文件("overview.at");
+导入.文件("login.at");
+
+u64 last_boot_frame=0;
+声明 boot_progress(info:BootInfo*)->void {
+    如果(info->fb.base==0) 返回;
+    u64 ms=splash_ms(info);
+    如果(ms-last_boot_frame>=16){
+        orbit_frame(&info->fb,orbit_phase(ms),0,假);
+        last_boot_frame=ms;
+    }
+};
+
+不返回 声明 fail_with_label(info:BootInfo*,reason:u8*,label_id:u32)->void {
+    不安全 {硬件.关中断();}
+    finish_splash(info,真,label_id);
+    log_event(info,reason);
+    halt_cpu();
+};
+
+不返回 声明 init_failed(info:BootInfo*,reason:u8*)->void {
+    fail_with_label(info,reason,LABEL_INIT_FAILED);
+};
+
+声明 kernel_init(info:BootInfo*)->void {
+    install_tables();
+    boot_progress(info);
+    log_event(info,转换(u8*,"AOS:IDT_OK"));
+    如果(!pages_init(info) || !pages_check(info))
+        init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:PAGES"));
+    log_event(info,转换(u8*,"AOS:PAGES_OK"));
+    serial_value(转换(u8*,"AOS:POOL_PAGES="),free_count);
+    boot_progress(info);
+    如果(!paging_init(info)) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:PAGING"));
+    如果(info->fb.base!=0) fault_display=&info->fb;
+    serial_value(转换(u8*,"AOS:CR3="),kernel_cr3);
+    log_event(info,转换(u8*,"AOS:PAGING_OK"));
+    如果(!probe_page_fault()) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:FAULT_TEST"));
+    log_event(info,转换(u8*,"AOS:FAULT_TEST_OK"));
+    如果(!heap_check()) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:HEAP"));
+    log_event(info,转换(u8*,"AOS:HEAP_OK"));
+    boot_progress(info);
+    如果(!irq_init()) init_failed(info,转换(u8*,"AOS:KERNEL_FAILED:IRQ"));
+    log_event(info,转换(u8*,"AOS:TIMER_OK"));
+    如果(info->ticks_per_ms>=1000 && info->ticks_per_ms<=20000000) storage_wait_ticks=info->ticks_per_ms*5000;
+    如果(!mount_disks(info) || !accounts_init()) fail_with_label(info,转换(u8*,"AOS:KERNEL_FAILED:DISK"),LABEL_DISK_ERROR);
+    log_event(info,转换(u8*,"AOS:FS_OK"));
+    audio_init();
+    network_init();
+    repository_init();
+    usb_init();
+    boot_progress(info);
+    console_init(&info->fb);
+    vga_prepare(&info->fb);
+    display_init(&info->fb);
+    gpu_init();
+    power_info=info;
+    serial_value(转换(u8*,"POWER:FACS="),info->facs);
+    smp_init(info);
+    如果(!start_users(info)) fail_with_label(info,转换(u8*,"AOS:KERNEL_FAILED:USERS"),LABEL_PROGRAM_ERROR);
+    log_event(info,转换(u8*,"AOS:USER_MODE_OK"));
+    log_event(info,转换(u8*,"AOS:ISOLATION_OK"));
+    log_event(info,转换(u8*,"AOS:IPC_OK"));
+    serial_value(转换(u8*,"AOS:FREE_PAGES="),free_count);
+};
+
+入口 不返回 声明 kernel_main(info:BootInfo*)->void {
+    serial_init();
+    不安全 {硬件.关中断();}
+    如果(!valid_handoff(info,usize(调试.帧指针()),usize(&kernel_main))){
+        如果(info!=空 && usize(info)%PAGE_BYTES==0 && info->magic==BOOT_MAGIC &&
+           info->version==BOOT_VERSION && info->bytes==布局.大小(BootInfo) && valid_fb(&info->fb)){
+            finish_splash(info,真,LABEL_BAD_HANDOFF);
+        }
+        serial_print(转换(u8*,"AOS:KERNEL_FAILED:HANDOFF\r\n"));
+        halt_cpu();
+    }
+    log_event(info,转换(u8*,"AOS:KERNEL_ENTRY"));
+    log_event(info,转换(u8*,"AOS:STACK_OK"));
+    log_event(info,转换(u8*,"AOS:MEMORY_MAP_OK"));
+    如果(info->fb.base!=0) log_event(info,转换(u8*,"AOS:FRAMEBUFFER_OK"));
+    kernel_init(info);
+    log_event(info,转换(u8*,"AOS:KERNEL_READY"));
+    如果(info->fb.base==0){
+        serial_print(转换(u8*,"AOS:HALTED\r\n"));
+        halt_cpu();
+    }
+    finish_splash(info,假,0);
+    serial_print(转换(u8*,"AOS:SPLASH_OK\r\n"));
+    wait_frame(info,HOLD_MS);
+    login_screen(&info->fb);
+    system_main(info);
+};

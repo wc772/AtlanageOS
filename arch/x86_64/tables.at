@@ -1,0 +1,75 @@
+紧凑 C结构 TablePointer { limit:u16; base:usize; };
+紧凑 C结构 Gate {
+    low:u16; selector:u16; ist:u8; flags:u8;
+    middle:u16; high:u32; reserved:u32;
+};
+编译期断言(布局.大小(TablePointer)==10);
+编译期断言(布局.大小(Gate)==16);
+预处理.有 USER_CS 0x23
+预处理.有 USER_SS 0x1b
+预处理.有 CALL_VECTOR 0x80
+预处理.有 RUN_VECTOR 0x81
+对齐(16) u64 kernel_gdt[7]=[0,0x00af9b000000ffff,0x00cf93000000ffff,
+                            0x00cff3000000ffff,0x00affb000000ffff,0,0];
+对齐(16) u8 kernel_tss[104];
+对齐(4096) u8 emergency[2][16384];
+对齐(16) Gate kernel_idt[256];
+
+// CPU 自动压入的错误码和软件补的 0 在同一位置，后面紧接硬件返回帧。
+C结构 Trap {
+    r15:usize; r14:usize; r13:usize; r12:usize;
+    r11:usize; r10:usize; r9:usize; r8:usize;
+    rbp:usize; rdi:usize; rsi:usize; rdx:usize; rcx:usize; rbx:usize; rax:usize;
+    vector:usize; error:usize; ip:usize; cs:usize; flags:usize; sp:usize; ss:usize;
+};
+编译期断言(布局.偏移(Trap,ip)==136);
+编译期断言(布局.大小(Trap)==176);
+
+// 每个向量固定 16 字节。#DF、#TS、#NP、#SS、#GP、#PF、#AC、
+// #CP、#VC、#SX 由处理器给出错误码。来自用户态的入口由 TSS.RSP0 切换栈。
+对齐(16) 裸函数 声明 vector_stubs()->void {
+    汇编(".set irqno,0\n.rept 256\n.if irqno!=8 && (irqno<10 || irqno>14) && irqno!=17 && irqno!=21 && irqno!=29 && irqno!=30\npush 0\n.endif\npush offset irqno\njmp trap_entry\n.balign 16,0x90\n.set irqno,irqno+1\n.endr");
+};
+
+// 允许调度器在返回前替换整份上下文。RBX 在调用期间保存现场地址。
+// 整个内核仅用通用寄存器，编译时关闭红区。
+裸函数 声明 trap_entry()->void {
+    汇编("cld\npush rax\npush rbx\npush rcx\npush rdx\npush rsi\npush rdi\npush rbp\npush r8\npush r9\npush r10\npush r11\npush r12\npush r13\npush r14\npush r15");
+    汇编("mov rbx, rsp\nmov rcx, rsp\nand rsp, -16\nsub rsp, 32\ncall trap_dispatch\nmov rsp, rbx");
+    汇编("pop r15\npop r14\npop r13\npop r12\npop r11\npop r10\npop r9\npop r8\npop rbp\npop rdi\npop rsi\npop rdx\npop rcx\npop rbx\npop rax\nadd rsp, 16\niretq");
+};
+
+// 切换到内核代码段和数据段。此时中断关闭，仍在引导器提供的内核栈上。
+裸函数 声明 reload_segments()->void {
+    汇编("push 8\nlea rax, [rip + 1f]\npush rax\nretfq\n1:\nmov ax, 16\nmov ss, ax\nmov ds, ax\nmov es, ax\nxor eax, eax\nmov fs, ax\nmov gs, ax\nret");
+};
+
+声明 load_cpu_tables(gdt:u64*,state:u8*,core:u32)->void {
+    usize tss=usize(state);
+    内存.写16(state+102,104); // I/O 位图位于段界限外，端口访问限内核态。
+    内存.写64(state+36,usize(&emergency[core][0])+16384); // IST1: 双重故障
+    gdt[5]=103 | ((tss&0xffffff)<<16) | (u64(0x89)<<40) | (((tss>>24)&255)<<56);
+    gdt[6]=tss>>32;
+    TablePointer gdtr=[布局.大小(u64[7])-1,usize(gdt)];
+    TablePointer idtr=[布局.大小(Gate[256])-1,usize(kernel_idt)];
+    不安全 {
+        硬件.装载GDT(&gdtr);
+        reload_segments();
+        汇编("mov ax, 0x28\nltr ax","rax");
+        硬件.装载IDT(&idtr);
+    }
+};
+声明 install_tables()->void {
+    循环(usize n=0;n<256;n++){
+        usize target=usize(&vector_stubs)+16*n;
+        设 gate:Gate* = &kernel_idt[n];
+        gate->low=u16(target);
+        gate->middle=u16(target>>16);
+        gate->high=u32(target>>32);
+        gate->selector=8;
+        gate->flags=0x8e;
+        如果(n==8) gate->ist=1;
+        如果(n==CALL_VECTOR) gate->flags=0xee;
+    }
+    load_cpu_tables(kernel_gdt,kernel_tss,0);
+};

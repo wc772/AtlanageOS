@@ -1,0 +1,210 @@
+导入.文件("../../drivers/wordmark.at");
+
+声明 icon(id:u32,x:i32,y:i32,large:bool)->void {
+    i32 size=32;
+    如果(large) size=48;
+    如果(y>=clip_t || y+size<=clip_b || x>=clip_r || x+size<=clip_l) 返回;
+    如果(id>=PACKAGE_BASE){
+        A3矩形 shape=[x,y,size,size];
+        A3_边框(&shape,7,2);
+        如果(apps[id].name!=空) A3_字符(x+size/2-5,y+size/2-10,apps[id].name[0]);
+        返回;
+    }
+    循环(i32 row=0;row<size;row++){
+        i32 d=upper(0,upper(8-row,row-size+9));
+        i32 cut=(d*d+9)/12;
+        i32 length=size-2*cut;
+        A3_填充(x+cut,y+size-1-row,length,1,u8(80+id%8));
+        u8 shine=u8(9+id%8);如果(shine==16) shine=93;
+        i32 split=limit((size*3)/2-row*2-cut,0,length);
+        如果(split>0) A3_填充(x+cut,y+size-1-row,split,1,shine);
+        循环(i32 k=0;k<size/16;k++){
+            i32 index=(i32(id)*size+row)*(size/16)+k;
+            u64 bits=0;
+            如果(large) bits=ui_shortcuts[index];
+            否则 bits=ui_icons[index];
+            循环(i32 j=0;j<16;j++){
+                如果((bits&15)>=11) A3_点(x+k*16+j,y+size-1-row,91);
+                又如果((bits&15)>=4) A3_点(x+k*16+j,y+size-1-row,u8(1+id%8));
+                bits=bits>>4;
+            }
+        }
+    }
+};
+
+声明 wordmark(x:i32,y:i32)->void {
+    如果(x>=clip_r || x+66<=clip_l || y>=clip_t || y+21<=clip_b) 返回;
+    循环(i32 j=0;j<21;j++){
+        循环(i32 i=0;i<66;i++){
+            i32 a=0;
+            循环(i32 k=0;k<16;k++){
+                如果(logo_sample(16*i+4*(k%4)+2,16*j+4*(k/4)+2)) a++;
+            }
+            A3_点(x+i,y+20-j,u8(240+a*15/16));
+        }
+    }
+};
+
+声明 paint_window(id:u32,now:u64)->void {
+    设 w:A3矩形* = &windows[id];
+    如果(w->x>=clip_r+12 || w->y>=clip_t+14 || w->x+w->w<=clip_l-12 || w->y+w->h<=clip_b-10) 返回;
+    i32 edge=1;
+    如果(active==id) edge=2;
+    surface(w,14,edge);
+    i32 y=w->y+w->h-52,right=w->x+w->w;
+    设 title:u8* = apps[id].name;
+    如果(id==PC && managing) title=local_label(转换(u8*,"应用管理"),转换(u8*,"Apps"));
+    如果(id==FILES && file_mode==NAME_MODE) title=local_label(转换(u8*,"新建文件"),转换(u8*,"New file"));
+    如果(id==FILES && file_mode==NAME_MODE && file_op!=0){
+        title=local_label(转换(u8*,"移动或重命名"),转换(u8*,"Move or rename"));
+        如果(file_op==OP_MKDIR) title=local_label(转换(u8*,"新建目录"),转换(u8*,"New folder"));
+        如果(file_op==OP_COPY) title=local_label(转换(u8*,"复制到"),转换(u8*,"Copy to"));
+        如果(file_op==OP_PACK) title=local_label(转换(u8*,"压缩到"),转换(u8*,"Pack to"));
+        如果(file_op==OP_UNPACK) title=local_label(转换(u8*,"解压到"),转换(u8*,"Unpack to"));
+    }
+    如果(id==TRASH && erase_op==OP_EMPTY) title=local_label(转换(u8*,"清空回收站？"),转换(u8*,"Empty trash?"));
+    如果(id==TRASH && erase_op==OP_ERASE) title=local_label(转换(u8*,"永久删除所选文件？"),转换(u8*,"Delete permanently?"));
+    如果(id==FILES && file_mode==LIST_MODE && folder_len>0) title=folder;
+    如果(id==FILES && file_mode==EDIT_MODE) title=original.name;
+    如果(id==FILES && file_mode==MEDIA_MODE) title=media.name;
+    如果((id==FILES || id==TRASH) && active==id && file_message!=空) title=file_message;
+    如果(active==id) A3_填充(w->x+10,y+17,3,18,89);
+    如果(id==FILES && (title==original.name || title==folder || title==media.name)) A3_短名称(w->x+22,y+14,title,w->w-170);
+    又如果(id>=CATALOG_END) A3_短名称(w->x+22,y+14,title,w->w-170);
+    否则 A3_标签(w->x+22,y+14,title);
+    A3_填充(w->x+1,y,w->w-2,1,88);
+    u8 cross=255;
+    如果(active==id && pointer_visible && !menu && !tray && !dragging && !carrying &&
+       pointer_y>=y && pointer_y<y+52 && pointer_x<right && pointer_x>=right-138){
+        i32 dx=right-pointer_x;
+        如果(dx<=48){A3_填充(right-46,y+8,38,36,84);cross=91;}
+        又如果(dx<=94) A3_填充(right-90,y+8,38,36,90);
+        否则 A3_填充(right-134,y+8,38,36,90);
+    }
+    A3_填充(right-122,y+25,14,2,255);
+    i32 size=14;
+    如果(snapped[id]!=0){
+        size=11;
+        A3_填充(right-74,y+32,11,2,255);A3_填充(right-65,y+23,2,11,255);
+    }
+    A3_填充(right-78,y+19,size,2,255);
+    A3_填充(right-78,y+17+size,size,2,255);
+    A3_填充(right-78,y+19,2,size,255);
+    A3_填充(right-80+size,y+19,2,size,255);
+    循环(i32 k=0;k<3;k++){A3_点(right-7-k*3,w->y+6,255);A3_点(right-7,w->y+6+k*3,255);}
+    循环(i32 i=0;i<13;i++){
+        A3_填充(right-33+i,y+19+i,2,2,cross);
+        A3_填充(right-33+i,y+31-i,2,2,cross);
+    }
+    如果(id==NOTES) draw_notes();
+    又如果(id==WATCH) draw_watch(now);
+    又如果(id==TASKS) draw_tasks();
+    又如果(id==PC) draw_pc();
+    又如果(id>=OPTIONS && id<=WEB) tool_panel(id,w,假);
+    又如果(id==SHELL) draw_terminal();
+    又如果(id>=CATALOG_END) client_panel(id,假);
+    否则 draw_files(id);
+};
+
+i32 strip_width=0;
+u8 texture[163840];
+i32 texture_id=-1;
+i32 cache_width=0,cache_height=0;
+i32 tex_x[1920],tex_mix[1920];
+声明 load_wall()->void {
+    如果(texture_id==i32(settings.wallpaper)) 返回;
+    texture_id=i32(settings.wallpaper);
+    cache_width=0;
+    如果(texture_id!=0 && texture_id!=3) 返回;
+    usize first=WALLPAPER_BLOCK;
+    如果(texture_id==3) first+=320;
+    循环(usize i=0;i<320;i++){
+        如果(request(SYS_ASSET,usize(texture+i*512),first+i)!=0){texture_id=-2;返回;}
+    }
+};
+声明 texture_row(dst:u8*,y:i32)->void {
+    i32 fy=y*319*32/canvas_h;
+    设 a:u8* = texture+512*(fy/32);
+    设 b:u8* = a+512;
+    i32 t=fy%32;
+    循环(i32 x=0;x<canvas_w;x++){
+        i32 k=tex_x[x],m=tex_mix[x];
+        i32 p=a[k]*(32-m)+a[k+1]*m,q=b[k]*(32-m)+b[k+1]*m;
+        dst[x]=u8((p*(32-t)+q*t+512)/1024);
+    }
+};
+u8 ribbon[1920],ribbon2[1920],ribbon3[1920];
+声明 ribbon_span(row:u8*,strip:u8*,start:i32,end:i32)->void {
+    i32 l=upper(start,clip_l),r=lower(end,clip_r);
+    如果(l<r) 内存.复制(row+l,strip+(l-start),usize(r-l));
+};
+声明 compose(now:u64)->void {
+    如果(clip_r==0) 返回;
+    如果(strip_width!=canvas_w){
+        strip_width=canvas_w;
+        循环(i32 i=0;i<canvas_w;i++){
+            i32 k=i*512/canvas_w;
+            tex_x[i]=i*511/canvas_w;tex_mix[i]=(i*511*32/canvas_w)%32;
+            ribbon[i]=u8(16+upper(0,62-k/6));
+            ribbon2[i]=u8(16+upper(0,44-k/7));
+            ribbon3[i]=u8(16+upper(0,30-k/9));
+        }
+    }
+    设 backdrop:u8* = 转换(u8*,BACKDROP_BASE);
+    bool cached=texture_id==0 || texture_id==3;
+    如果(cached && (cache_width!=canvas_w || cache_height!=canvas_h)){
+        循环(i32 line=0;line<canvas_h;line++){texture_row(backdrop+line*canvas_w,line);}
+        cache_width=canvas_w;cache_height=canvas_h;
+    }
+    循环(i32 y=clip_b;y<clip_t;y++){
+        设 row:u8* = canvas+(canvas_h-1-y)*canvas_w;
+        如果(cached){内存.复制(row+clip_l,backdrop+y*canvas_w+clip_l,usize(clip_r-clip_l));继续;}
+        如果(settings.wallpaper==1){内存.填充(row+clip_l,20,usize(clip_r-clip_l));继续;}
+        i32 v=y*1024/canvas_h-500;
+        i32 bend=(v*v/1024+v/2+470)*canvas_w/1024;
+        i32 second=bend+(96+v/6)*canvas_w/512;
+        i32 third=upper(second,bend+(218-v/5)*canvas_w/512);
+        i32 end=lower(clip_r,bend);
+        如果(end>clip_l) 内存.填充(row+clip_l,u8(20+(v+500)/45),usize(end-clip_l));
+        ribbon_span(row,ribbon,bend,second);
+        ribbon_span(row,ribbon2,second,third);
+        ribbon_span(row,ribbon3,third,canvas_w);
+    }
+    如果(settings.wallpaper==1) wordmark(canvas_w/2-33,canvas_h/2-10);
+    shortcuts(假,now);
+    循环(u32 i=0;i<depth;i++){draw_layer(layers[i],now);}
+    shrink_window();
+    preview(now);
+    如果(clip_b<BAR) dock(假,now);
+    如果(menu) launcher();
+    如果(tray) status_panel(假);
+    shell_panels(假);
+    如果(spelled!=0) draw_ime();
+    如果(carrying) draw_pick();
+    如果(save_failed){
+        A3矩形 warning=[canvas_w/2-96,BAR+8,192,46];
+        A3_边框(&warning,10,1);
+        A3_标签(warning.x+16,warning.y+11,local_label(转换(u8*,"无法保存桌面设置"),转换(u8*,"Cannot save layout")));
+    }
+    如果(grab_frame) color_shot();
+    如果(pointer_visible) paint_pointer();
+};
+
+声明 paint_pointer()->void {
+    // 白箭头加一像素黑边，经过文字和边框时保持可见。
+    u16 shape[19]=[1,3,7,15,31,63,127,255,511,1023,2047,4095,8191,
+                   463,455,899,897,1792,768];
+    i32 scale=1;
+    如果((settings.layout&BIG_POINTER)!=0) scale=2;
+    循环(i32 pass=0;pass<2;pass++){
+        循环(i32 j=0;j<19;j++){
+            循环(i32 i=0;i<13;i++){
+                如果((shape[j]&(1<<i))==0) 继续;
+                i32 x=pointer_x+i*scale,y=pointer_y-j*scale;
+                如果(pass==0) A3_填充(x-scale,y-scale,3*scale,3*scale,92);
+                否则 A3_填充(x,y,scale,scale,91);
+            }
+        }
+    }
+};
+

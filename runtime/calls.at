@@ -1,0 +1,191 @@
+// AOS 内部调用号。文件和控制台缓冲区由内核逐页检查。
+预处理.有 SYS_SELF 1
+预处理.有 SYS_TICKS 2
+预处理.有 SYS_SEND 3
+预处理.有 SYS_RECV 4
+预处理.有 SYS_SLEEP 5
+预处理.有 SYS_EXIT 6
+预处理.有 SYS_PREEMPTIONS 7
+预处理.有 SYS_REPORT 8
+预处理.有 SYS_KEY 9
+预处理.有 SYS_PRINT 10
+预处理.有 SYS_LIST 11
+预处理.有 SYS_READ 12
+预处理.有 SYS_WRITE 13
+预处理.有 SYS_DISPLAY 14
+预处理.有 SYS_FRAME_WAIT 15
+预处理.有 SYS_DIRECTORY 16
+预处理.有 SYS_RECYCLE 17
+预处理.有 SYS_SYSTEM 18
+预处理.有 SYS_CONSOLE 19
+预处理.有 SYS_TYPE 20
+预处理.有 SYS_PREFERENCES 21
+预处理.有 SYS_RTC 22
+预处理.有 SYS_ASSET 23
+预处理.有 SYS_FILE_OP 24
+预处理.有 SYS_STORAGE 25
+预处理.有 SYS_SETTINGS 26
+预处理.有 SYS_POWER 27
+预处理.有 SYS_START 28
+预处理.有 SYS_JOIN 29
+预处理.有 SYS_DATE 30
+预处理.有 SYS_AUDIO 31
+预处理.有 SYS_NET 32
+预处理.有 SYS_CAPTURE 33
+预处理.有 SYS_PUBLISH 34
+预处理.有 SYS_ACCOUNT 35
+预处理.有 SYS_THREAD 36
+预处理.有 SYS_STREAM 37
+预处理.有 OP_MKDIR 1
+预处理.有 OP_MOVE 2
+预处理.有 OP_COPY 3
+预处理.有 OP_ERASE 4
+预处理.有 OP_EMPTY 5
+预处理.有 OP_INSTALL 6
+预处理.有 OP_PACK 7
+预处理.有 OP_UNPACK 8
+预处理.有 OP_READONLY 9
+预处理.有 OP_WRITABLE 10
+预处理.有 OP_PRIVATE 11
+预处理.有 OP_PUBLIC 12
+预处理.有 OP_UNINSTALL 13
+预处理.有 OP_ACL 14
+预处理.有 OP_SHORTCUT 15
+预处理.有 OP_EXAMPLE 16
+预处理.有 APP_PIN 65536
+预处理.有 APP_TILE 131072
+预处理.有 INSTALLED_FILE 16
+预处理.有 PREF_BYTES 12
+预处理.有 CALL_ERROR 0xffffffffffffffff
+预处理.有 NOT_FOUND 0xfffffffffffffffe
+预处理.有 DISK_FULL 0xfffffffffffffffd
+预处理.有 BAD_NAME 0xfffffffffffffffc
+预处理.有 IN_TRASH 0xfffffffffffffffb
+预处理.有 ALREADY_EXISTS 0xfffffffffffffffa
+预处理.有 ACCESS_DENIED 0xfffffffffffffff9
+预处理.有 LIMIT_EXCEEDED 0xfffffffffffffff8
+预处理.有 NOT_EMPTY 0xfffffffffffffff7
+预处理.有 BAD_DATA 0xfffffffffffffff6
+预处理.有 CLOCK_PID 1
+预处理.有 PULSE_PID 2
+预处理.有 CHECK_PID 3
+预处理.有 ASHELL_PID 4
+预处理.有 WINDOW_PID 5
+预处理.有 FS_SLOTS 64
+预处理.有 NAME_BYTES 64
+预处理.有 TEXT_BYTES 16384
+预处理.有 MAX_FILE_BYTES 131072
+预处理.有 IS_DIR 1
+预处理.有 READ_ONLY 2
+预处理.有 PRIVATE_FILE 4
+预处理.有 IN_BIN 8
+预处理.有 SERVICE_COUNT 5
+预处理.有 TASK_COUNT 12
+预处理.有 SYS_ARGUMENT 38
+预处理.有 SYS_BROWSER 39
+预处理.有 SYS_STOP 40
+预处理.有 SYS_PANEL 41
+预处理.有 SYS_ACTION 42
+预处理.有 SYS_RESOLUTION 43
+预处理.有 SYS_REPO 44
+C结构 PanelItem { label:u8[64]; x:u32; y:u32; width:u32; kind:u32; };
+C结构 AppPanel { token:u64; slot:u32; count:u32; items:PanelItem[8]; };
+预处理.有 KEY_BROWSER 143
+预处理.有 KEY_SELECT_ALL 144
+预处理.有 KEY_COPY 145
+预处理.有 KEY_CUT 146
+预处理.有 KEY_PASTE 147
+预处理.有 KEY_SELECT_LEFT 148
+预处理.有 KEY_SELECT_RIGHT 149
+预处理.有 WAIT_CHILD 9
+预处理.有 WAIT_JOIN 10
+预处理.有 READY 1
+预处理.有 WAIT_MESSAGE 2
+预处理.有 SLEEPING 3
+预处理.有 EXITED 4
+预处理.有 FAULTED 5
+预处理.有 WAIT_KEY 6
+预处理.有 WAIT_FRAME 7
+预处理.有 WAIT_CONSOLE 8
+
+C结构 FileInfo { name:u8[64]; bytes:u32; deleted:u32; flags:u32; owner:u32; };
+C结构 FileList { items:FileInfo[64]; };
+C结构 FileOperation { src:u8[64]; dst:u8[64]; };
+C结构 StorageInfo { slots:u32; used:u32; limit:u32; version:u32; bytes:u64; generation:u64; };
+C结构 FileStream { name:u8[64]; offset:u32; length:u32; addr:usize; };
+C结构 BrowserPage { url:u8[256]; length:u32; text:u8[16384]; links:u8[16][256]; link_count:u32; };
+C结构 TaskInfo {
+    name:u8[24];
+    pid:u32; state:u32;
+    pages:u64; slices:u64; received:u64;
+};
+C结构 SystemInfo {
+    free_pages:u64; ticks:u64;
+    width:u32; height:u32;
+    items:TaskInfo[12];
+};
+C结构 TerminalView {
+    row:u32; column:u32;
+    lines:u16[64][121];
+};
+预处理.有 WIDE_TAIL 65535
+编译期断言(布局.大小(FileList)==FS_SLOTS*布局.大小(FileInfo));
+编译期断言(布局.大小(SystemInfo)==24+TASK_COUNT*布局.大小(TaskInfo));
+
+C结构 TextFile {
+    name:u8[64];
+    text:u8[16384];
+};
+编译期断言(布局.大小(TextFile)==NAME_BYTES+TEXT_BYTES);
+
+// 窗口服务私有的灰度画布。原点在左上角，行跨度为 SYS_DISPLAY 返回的宽度。
+预处理.有 CANVAS_W 1920
+预处理.有 CANVAS_H 1080
+// 窗口服务私有区域，与程序及用户栈间隔 2 MiB。系统调用的参数区独立分配。
+预处理.有 BACKDROP_BASE 0x8000600000
+预处理.有 EV_SHOW 0x100
+预处理.有 EV_TICK 0x101
+预处理.有 EV_POINTER 0x200
+预处理.有 EV_LEFT_DOWN 0x400
+预处理.有 EV_RIGHT_DOWN 0x800
+预处理.有 KEY_OVERVIEW 150
+预处理.有 KEY_DESK_PREV 151
+预处理.有 KEY_DESK_NEXT 152
+预处理.有 KEY_SEND_PREV 153
+预处理.有 KEY_SEND_NEXT 154
+预处理.有 KEY_PEEK 155
+预处理.有 KEY_CENTER 156
+预处理.有 KEY_SETTINGS 157
+预处理.有 KEY_FILES 158
+预处理.有 KEY_QUICK 159
+预处理.有 KEY_SWITCH 160
+预处理.有 KEY_UNDO 161
+预处理.有 KEY_REDO 162
+预处理.有 KEY_SCREENSHOT 163
+预处理.有 KEY_SNIP 164
+预处理.有 KEY_CLIPBOARD 165
+预处理.有 KEY_LAYOUT 166
+预处理.有 KEY_LOCK 167
+预处理.有 KEY_LEFT 128
+预处理.有 KEY_RIGHT 129
+预处理.有 KEY_DELETE 130
+预处理.有 KEY_HOME 131
+预处理.有 KEY_END 132
+预处理.有 KEY_UP 133
+预处理.有 KEY_DOWN 134
+预处理.有 KEY_APPS 135
+预处理.有 KEY_MINIMIZE 136
+预处理.有 KEY_CLOSE 137
+预处理.有 KEY_SAVE 138
+预处理.有 KEY_INPUT 139
+预处理.有 KEY_MAXIMIZE 140
+预处理.有 KEY_SNAP_LEFT 141
+预处理.有 KEY_SNAP_RIGHT 142
+C结构 FrameUpdate {
+    pixels:usize;
+    x:u32;
+    y:u32;
+    width:u32;
+    height:u32;
+};
+编译期断言(布局.大小(FrameUpdate)==24);

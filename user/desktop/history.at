@@ -1,0 +1,48 @@
+// 便笺与文件各自保留八个版本。保存正文、光标和选区；不缓存易失的排版结果。
+C结构 EditVersion {
+    text:u8[16384];
+    size:i32;caret:i32;anchor:i32;
+};
+C结构 EditHistory {
+    items:EditVersion[8];
+    first:u32;count:u32;at:u32;
+};
+EditHistory note_versions,file_versions;
+声明 edit_snapshot(h:EditHistory*,edit:A3输入框*)->void {
+    设 v:EditVersion* = &h->items[(h->first+h->at)%8];
+    如果(h->count>0){
+        i32 j=0;
+        如果(edit->count==v->size){
+            假如(j<edit->count && edit->text[j]==v->text[j]){j++;}
+            如果(j==edit->count){v->caret=edit->caret;v->anchor=edit->anchor;返回;}
+        }
+        如果(h->at==7) h->first=(h->first+1)%8;
+        否则 h->at++;
+        v=&h->items[(h->first+h->at)%8];
+    }
+    h->count=h->at+1;
+    v->size=edit->count;v->caret=edit->caret;v->anchor=edit->anchor;
+    内存.复制(v->text,edit->text,usize(edit->count));
+};
+声明 begin_file_edit()->void {
+    file_mode=EDIT_MODE;
+    file_versions.count=0;file_versions.at=0;file_versions.first=0;
+    edit_snapshot(&file_versions,&buffer);
+};
+声明 restore_edit(h:EditHistory*,edit:A3输入框*,redo:bool)->void {
+    如果(redo){
+        如果(h->at+1>=h->count) 返回;
+        h->at++;
+    } 否则 {
+        如果(h->at==0) 返回;
+        h->at--;
+    }
+    设 v:EditVersion* = &h->items[(h->first+h->at)%8];
+    edit->count=v->size;edit->caret=v->caret;edit->anchor=v->anchor;
+    内存.复制(edit->text,v->text,usize(v->size));
+    clear_ime();invalidate(active);
+};
+声明 track_edit()->void {
+    如果(active==NOTES) edit_snapshot(&note_versions,&note);
+    如果(active==FILES && file_mode==EDIT_MODE) edit_snapshot(&file_versions,&buffer);
+};

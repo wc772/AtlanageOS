@@ -1,0 +1,190 @@
+声明 shell_key_event(key:u64)->bool {
+    如果(overlay==SAVE_PANEL){save_choice(key);返回 真;}
+    如果(key==KEY_LOCK){
+        shell_reset();
+        如果(request(SYS_ACCOUNT,1,0)!=0){open_tools();confirm_power=3;}
+        redraw();返回 真;
+    }
+    如果(key==KEY_CLIPBOARD){clip_row=0;show_panel(CLIP_PANEL);返回 真;}
+    如果(key==KEY_LAYOUT && active!=DESKTOP){
+        context_id=active;
+        popup_x=windows[active].x+windows[active].w-72;
+        popup_y=windows[active].y+windows[active].h-49;
+        show_panel(LAYOUT_PANEL);返回 真;
+    }
+    如果(key==KEY_SNIP || key==KEY_SCREENSHOT){
+        selecting_area=假;toast_until=0;motion_kind=0;
+        如果(key==KEY_SNIP) show_panel(SNIP_PANEL);
+        否则 {show_panel(0);A3_矩形(&crop,0,0,canvas_w,canvas_h);grab_frame=真;}
+        返回 真;
+    }
+    如果(key==KEY_OVERVIEW){show_panel(TASK_VIEW_PANEL);返回 真;}
+    如果(key==KEY_CENTER){show_panel(NEWS_PANEL);返回 真;}
+    如果(key==KEY_QUICK){
+        bool opening=!tray;shell_reset();tray=opening;redraw();返回 真;
+    }
+    如果(key==KEY_PEEK){show_desktop();返回 真;}
+    如果(key==KEY_SETTINGS || key==KEY_FILES){
+        show_panel(0);
+        如果(key==KEY_SETTINGS) open_tools();否则 launch(FILES);
+        返回 真;
+    }
+    如果(key==KEY_SWITCH){
+        show_panel(0);order_windows(真);
+        如果(task_total!=0){
+            u32 k=0;
+            如果(task_total>1 && task_order[0]==active) k=1;
+            launch(task_order[k]);
+        }
+        返回 真;
+    }
+    如果(key>=KEY_DESK_PREV && key<=KEY_SEND_NEXT){
+        u32 next=current_desk+1;
+        如果(key==KEY_DESK_PREV || key==KEY_SEND_PREV) next=current_desk+DESKS-1;
+        如果(key>=KEY_SEND_PREV) send_to_desk(active,next);
+        否则 switch_desk(next);
+        返回 真;
+    }
+    如果(overlay==0) 返回 假;
+    如果(key==KEY_APPS){show_panel(0);toggle_menu();返回 真;}
+    如果(overlay==TASK_VIEW_PANEL) overview_key(key);
+    又如果(overlay==CLIP_PANEL) clip_key(key);
+    又如果(overlay==NEWS_PANEL && key==KEY_DELETE) news_clear();
+    又如果(overlay==NEWS_PANEL && key==113) flag_toggle(QUIET);
+    又如果(overlay==NEWS_PANEL && key==10 && news_count>0) news_open(news[0]);
+    否则 show_panel(0);
+    返回 真;
+};
+
+bool context_files=假;
+声明 right_click()->void {
+    context_id=DESKTOP;
+    context_files=假;
+    u32 kind=CONTEXT_PANEL;
+    循环(i32 i=i32(depth)-1;i>=0;i--){
+        u32 id=layers[i];
+        设 r:A3矩形* = &windows[id];
+        如果(!A3_命中(r,pointer_x,pointer_y)) 继续;
+        如果(id!=active) launch(id);
+        context_id=id;
+        如果(pointer_y>=r->y+r->h-52) kind=LAYOUT_PANEL;
+        又如果(id==FILES && file_mode==LIST_MODE){
+            i32 top=r->y+r->h-102;
+            如果(pointer_y<=top && pointer_y>=r->y+52){
+                i32 step=file_rows(r),k=selected[0]/step*step+(top-pointer_y)/34;
+                如果(k<entries(FILES) && (top-pointer_y)/34<step) selected[0]=k;
+                context_files=真;finding=假;clicked_index=-1;
+            }
+        }
+        跳出;
+    }
+    popup_x=pointer_x;popup_y=pointer_y;
+    show_panel(kind);
+};
+
+声明 context_label(row:u32)->u8* {
+    如果(context_files){
+        如果(row==0) 返回 local_label(转换(u8*,"打开"),转换(u8*,"Open"));
+        如果(row==1) 返回 local_label(转换(u8*,"复制"),转换(u8*,"Copy"));
+        如果(row==2) 返回 local_label(转换(u8*,"剪切"),转换(u8*,"Cut"));
+        如果(row==3) 返回 local_label(转换(u8*,"粘贴"),转换(u8*,"Paste"));
+        如果(row==4) 返回 local_label(转换(u8*,"重命名"),转换(u8*,"Rename"));
+        如果(row==5) 返回 local_label(转换(u8*,"新建目录"),转换(u8*,"New folder"));
+        如果(row==6) 返回 local_label(转换(u8*,"新建文件"),转换(u8*,"New file"));
+        返回 local_label(转换(u8*,"移到回收站"),转换(u8*,"Move to trash"));
+    }
+    如果(context_id!=DESKTOP){
+        如果(row==0) 返回 local_label(转换(u8*,"贴靠布局"),转换(u8*,"Snap layouts"));
+        如果(row==1) 返回 local_label(转换(u8*,"移到下一桌面"),转换(u8*,"Move to next desk"));
+        如果(row==2) 返回 local_label(转换(u8*,"最小化"),转换(u8*,"Minimize"));
+        如果(row==3) 返回 local_label(转换(u8*,"最大化或还原"),转换(u8*,"Maximize / restore"));
+        返回 local_label(转换(u8*,"关闭窗口"),转换(u8*,"Close window"));
+    }
+    如果(row==0) 返回 local_label(转换(u8*,"任务视图"),转换(u8*,"Task view"));
+    如果(row==1) 返回 local_label(转换(u8*,"桌面图标"),转换(u8*,"Toggle shortcuts"));
+    如果(row==2) 返回 local_label(转换(u8*,"更换壁纸"),转换(u8*,"Next wallpaper"));
+    如果(row==3) 返回 local_label(转换(u8*,"更换主题"),转换(u8*,"Next theme"));
+    如果(row==4) 返回 local_label(转换(u8*,"系统设置"),转换(u8*,"Settings"));
+    返回 local_label(转换(u8*,"通知中心"),转换(u8*,"Notifications"));
+};
+声明 context_action(row:u32)->void {
+    show_panel(0);
+    如果(context_files && active==FILES && file_mode==LIST_MODE){
+        u64 keys[8]=[10,KEY_COPY,KEY_CUT,KEY_PASTE,114,100,110,KEY_DELETE];
+        如果(row>=1 && row<=3) file_clip(keys[row]);
+        否则 file_key(FILES,keys[row]);
+        返回;
+    }
+    如果(context_id!=DESKTOP){
+        如果(!visible(context_id)) 返回;
+        如果(row==0) show_panel(LAYOUT_PANEL);
+        如果(row==1) send_to_desk(context_id,current_desk+1);
+        如果(row==2) hide_window(context_id,假);
+        如果(row==3) fit_window(context_id,KEY_MAXIMIZE);
+        如果(row==4) hide_window(context_id,真);
+        返回;
+    }
+    如果(row==0) show_panel(TASK_VIEW_PANEL);
+    如果(row==1) option_key(51);
+    如果(row==2) option_key(50);
+    如果(row==3) option_key(55);
+    如果(row==4) open_tools();
+    如果(row==5) show_panel(NEWS_PANEL);
+};
+声明 context_panel(click:bool)->void {
+    i32 count=6;
+    如果(context_id!=DESKTOP) count=5;
+    如果(context_files) count=8;
+    i32 step=lower(41,(canvas_h-16)/count);
+    i32 h=count*step+16;
+    A3矩形 box=[limit(popup_x,4,canvas_w-242),limit(popup_y-h,0,canvas_h-h),238,h];
+    如果(!click) surface(&box,14,1);
+    循环(i32 i=0;i<count;i++){
+        A3矩形 cell=[box.x+8,box.y+h-8-(i+1)*step,222,step];
+        如果(A3_命中(&cell,pointer_x,pointer_y)){
+            如果(click){context_action(u32(i));返回;}
+            A3_边框(&cell,8,1);
+        }
+        如果(!click) A3_标签(cell.x+12,cell.y+(step-24)/2,context_label(u32(i)));
+    }
+    如果(click) show_panel(0);
+};
+声明 layout_panel(click:bool)->void {
+    A3矩形 box=[limit(popup_x-150,4,canvas_w-310),limit(popup_y-186,2,canvas_h-188),306,186];
+    如果(!click){
+        surface(&box,14,1);
+        A3_标签(box.x+16,box.y+148,local_label(转换(u8*,"贴靠布局"),转换(u8*,"Snap layouts")));
+    }
+    u64 modes[7]=[KEY_MAXIMIZE,KEY_SNAP_LEFT,KEY_SNAP_RIGHT,202,203,200,201];
+    循环(i32 i=0;i<7;i++){
+        如果(i>=1 && canvas_w<860) 跳出;
+        如果(i>=3 && canvas_h-BAR<552) 跳出;
+        i32 x=box.x+16+i*94,y=box.y+80,width=86;
+        如果(i>=3){x=box.x+16+(i-3)*70;y=box.y+14;width=62;}
+        A3矩形 item=[x,y,width,56];
+        bool hover=A3_命中(&item,pointer_x,pointer_y);
+        如果(click){
+            如果(!hover) 继续;
+            show_panel(0);
+            如果(visible(context_id)) fit_window(context_id,modes[i]);
+            返回;
+        }
+        i32 edge=1;如果(hover || modes[i]==snapped[context_id]) edge=2;
+        A3_边框(&item,8,edge);
+        A3矩形 target;
+        snap_rect(&target,modes[i]);
+        A3_填充(x+6+target.x*(width-12)/canvas_w,y+6+(target.y-BAR)*44/(canvas_h-BAR),
+                target.w*(width-12)/canvas_w,target.h*44/(canvas_h-BAR),89);
+    }
+    如果(click) show_panel(0);
+};
+声明 shell_panels(click:bool)->void {
+    如果(overlay==TASK_VIEW_PANEL) overview_panel(click);
+    又如果(overlay==NEWS_PANEL) center_panel(click);
+    又如果(overlay==CONTEXT_PANEL) context_panel(click);
+    又如果(overlay==SAVE_PANEL) save_dialog(click);
+    又如果(overlay==LAYOUT_PANEL) layout_panel(click);
+    又如果(overlay==SNIP_PANEL && !click) snip_preview();
+    又如果(overlay==CLIP_PANEL) clip_panel(click);
+    又如果(!click) toast(假);
+};

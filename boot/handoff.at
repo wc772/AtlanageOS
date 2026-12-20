@@ -1,0 +1,70 @@
+// 引导器与独立内核共享的内部交接格式。地址为启动时的恒等映射地址。
+预处理.有 BOOT_MAGIC 0x31544f4f42534f41
+预处理.有 BOOT_VERSION 5
+预处理.有 PROGRAM_BYTES 7864832
+预处理.有 LIVE_BYTES 16788480
+预处理.有 PROGRAM_MAPPING 7868416
+预处理.有 LIVE_MAPPING 16789504
+预处理.有 PAGE_BYTES 4096
+预处理.有 STACK_PAGES 16
+预处理.有 MAP_LIMIT 4194304
+预处理.有 IMAGE_LIMIT 67108864
+预处理.有 LOG_LIMIT 512
+
+C结构 Framebuffer {
+    base:usize;
+    bytes:usize;
+    width:u32;
+    height:u32;
+    stride:u32;      // 每行像素数，可能大于 width
+    format:u32;      // GOP 0=RGBX，1=BGRX；base=0 表示仅串口
+};
+
+C结构 BootInfo {
+    magic:u64;
+    version:u32;
+    bytes:u32;
+    image:usize;
+    image_bytes:usize;
+    stack:usize;
+    stack_bytes:usize;
+    map:usize;
+    map_bytes:usize;
+    map_capacity:usize;
+    descriptor_bytes:usize;
+    descriptor_version:u32;
+    log_bytes:u32;
+    fb:Framebuffer;
+    log:u8[512];
+    ticks_per_ms:u64;   // 引导阶段测量的 TSC 频率；无图形时为零
+    splash_start:u64;
+    ap_page:usize;
+    programs_base:usize;
+    live_base:usize;
+    media_kind:usize;
+    facs:usize;
+};
+编译期断言(布局.大小(Framebuffer)==32);
+编译期断言(布局.偏移(BootInfo,fb)==88);
+编译期断言(布局.偏移(BootInfo,log)==120);
+编译期断言(布局.偏移(BootInfo,ticks_per_ms)==120+LOG_LIMIT);
+编译期断言(布局.大小(BootInfo)==176+LOG_LIMIT);
+编译期断言(布局.大小(BootInfo)<=PAGE_BYTES);
+
+声明 valid_fb(fb:Framebuffer*)->bool {
+    返回 fb->base!=0 && fb->base%4==0 && fb->format<=1 &&
+         fb->width>=320 && fb->width<=8192 && fb->height>=240 && fb->height<=8192 &&
+         fb->stride>=fb->width && fb->stride<=32768 &&
+         fb->bytes>=usize(fb->stride)*fb->height*4 && fb->base+fb->bytes>fb->base;
+};
+
+声明 log_event(info:BootInfo*,text:u8*)->void {
+    serial_print(text);
+    serial_print(转换(u8*,"\r\n"));
+    假如(*text!=0 && info->log_bytes<LOG_LIMIT-2){
+        info->log[info->log_bytes++]=*text;
+        text++;
+    }
+    如果(info->log_bytes<LOG_LIMIT-1) info->log[info->log_bytes++]=10;
+    info->log[info->log_bytes]=0;
+};

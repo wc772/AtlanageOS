@@ -1,0 +1,143 @@
+// 即便超时也不回收、不复用仍可能由设备访问的内存。
+预处理.有 BLK_READ 0
+预处理.有 BLK_WRITE 1
+预处理.有 BLK_FLUSH 4
+预处理.有 SECTOR_BYTES 512
+预处理.有 VQ_SIZE 128
+
+C结构 Descriptor {
+    addr:u64;
+    bytes:u32;
+    flags:u16;
+    next:u16;
+};
+C结构 BlockDevice {
+    queue:u8*;
+    backing:u8*;
+    start:usize;
+    interface:u32;
+    sectors:u64;
+    port:u16;
+    index:u16;
+    writable:bool;
+    online:bool;
+};
+编译期断言(布局.大小(Descriptor)==16);
+对齐(4096) u8 program_queue[8192];
+对齐(4096) u8 data_queue[8192];
+BlockDevice program_disk;
+BlockDevice data_disk;
+
+声明 block_init(dev:BlockDevice*,slot:u32,queue:u8*,writable:bool)->bool {
+    如果(usize(queue)%4096!=0 || usize(queue)>>44!=0) 返回 假;
+    u32 config=0x80000000|(slot<<11);
+    不安全 {
+        硬件.写端口32(0xcf8,config);
+        如果(硬件.读端口32(0xcfc)!=0x10011af4) 返回 假;
+        硬件.写端口32(0xcf8,config+16);
+        u32 bar=硬件.读端口32(0xcfc);
+        如果((bar&3)!=1 || bar<0x1000 || bar>0xffc1) 返回 假;
+        u16 port=u16(bar&0xfffc);
+        硬件.写端口32(0xcf8,config+4);
+        硬件.写端口16(0xcfc,u16(硬件.读端口16(0xcfc)|0x405));
+        硬件.写端口8(u16(port+18),0);
+        u64 start=clock_ticks();
+        假如(硬件.读端口8(u16(port+18))!=0){
+            如果(clock_ticks()-start>storage_wait_ticks && 硬件.读端口8(u16(port+18))!=0) 返回 假;
+            硬件.暂停();
+        }
+        硬件.写端口8(u16(port+18),1);
+        硬件.写端口8(u16(port+18),3);
+        u32 features=硬件.读端口32(port);
+        // F_RO 为位 5，F_FLUSH 为位 9。只允许带刷新能力的可写盘保存数据。
+        如果(((features&32)!=0)==writable || (writable && (features&512)==0)) 返回 假;
+        硬件.写端口32(u16(port+4),features&544);
+        硬件.写端口16(u16(port+14),0);
+        如果(硬件.读端口16(u16(port+12))!=VQ_SIZE || 硬件.读端口32(u16(port+8))!=0) 返回 假;
+        内存.清零(queue,8192);
+        内存.写16(queue+2048,1); // AVAIL_F_NO_INTERRUPT
+        内存.屏障();
+        硬件.写端口32(u16(port+8),u32(usize(queue)>>12));
+        硬件.写端口8(u16(port+18),7);
+        如果(硬件.读端口8(u16(port+18))!=7) 返回 假;
+        dev->sectors=硬件.读端口32(u16(port+20));
+        dev->sectors|=u64(硬件.读端口32(u16(port+24)))<<32;
+        dev->queue=queue;
+        dev->index=0;
+        dev->port=port;
+        dev->writable=writable;
+        dev->online=dev->sectors!=0;
+        返回 dev->online;
+    }
+};
+
+// 固件已校准 TSC。用毫秒预算，避免不同 CPU 频率改变设备超时。
+u64 storage_wait_ticks=4000000000;
+声明 storage_failure(dev:BlockDevice*,op:u32,sector:u64,reason:u8*)->bool {
+    dev->online=假;
+    serial_print(reason);
+    serial_value(转换(u8*,"DISK:INTERFACE="),dev->interface);
+    serial_value(转换(u8*,"DISK:OP="),op);
+    serial_value(转换(u8*,"DISK:LBA="),sector);
+    返回 假;
+};
+声明 block_io(dev:BlockDevice*,op:u32,sector:u64,buf:u8*)->bool {
+    如果(!dev->online || sector>=dev->sectors || (op!=BLK_READ && !dev->writable) ||
+       (op!=BLK_FLUSH && buf==空)) 返回 假;
+    如果(dev->backing!=空){
+        设 mem:u8* = dev->backing+sector*SECTOR_BYTES;
+        如果(op==BLK_READ) 内存.复制(buf,mem,SECTOR_BYTES);
+        如果(op==BLK_WRITE) 内存.复制(mem,buf,SECTOR_BYTES);
+        返回 真;
+    }
+    sector+=dev->start;
+    如果(dev->interface!=0) 返回 controller_io(dev,op,sector,buf);
+    设 q:u8* = dev->queue;
+    设 desc:Descriptor* = 转换(Descriptor*,q);
+    设 req:u8* = q+6144;
+    设 payload:u8* = req+32;
+    内存.写32(req,op);
+    内存.写64(req+8,sector);
+    内存.易失写8(req+16,255);
+    desc[0].addr=usize(req);
+    desc[0].bytes=16;
+    desc[0].flags=1;
+    desc[0].next=2;
+    如果(op!=BLK_FLUSH){
+        desc[0].next=1;
+        desc[1].addr=usize(payload);
+        desc[1].bytes=SECTOR_BYTES;
+        desc[1].flags=3;
+        desc[1].next=2;
+        如果(op==BLK_WRITE){
+            desc[1].flags=1;
+            内存.复制(payload,buf,SECTOR_BYTES);
+        }
+    }
+    desc[2].addr=usize(req+16);
+    desc[2].bytes=1;
+    desc[2].flags=2;
+    u32 pos=dev->index%VQ_SIZE;
+    内存.写16(q+2052+pos*2,0);
+    内存.屏障();
+    dev->index=u16(dev->index+1);
+    内存.易失写16(q+2050,dev->index);
+    内存.屏障();
+    不安全 {硬件.写端口16(u16(dev->port+16),0);}
+    u64 start=clock_ticks();
+    假如(内存.易失读16(q+4098)!=dev->index){
+        如果(clock_ticks()-start>storage_wait_ticks){
+            如果(内存.易失读16(q+4098)==dev->index) 跳出;
+            返回 storage_failure(dev,op,sector,转换(u8*,"DISK:VIRTIO_TIMEOUT\r\n"));
+        }
+        不安全 {硬件.暂停();}
+    }
+    内存.屏障();
+    如果(内存.读32(q+4100+pos*8)!=0 || 内存.易失读8(req+16)!=0 ||
+       (op==BLK_READ && 内存.读32(q+4104+pos*8)!=SECTOR_BYTES+1)){
+        serial_value(转换(u8*,"DISK:STATUS="),内存.易失读8(req+16));
+        返回 storage_failure(dev,op,sector,转换(u8*,"DISK:VIRTIO_RESPONSE\r\n"));
+    }
+    如果(op==BLK_READ) 内存.复制(buf,payload,SECTOR_BYTES);
+    返回 真;
+};

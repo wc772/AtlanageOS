@@ -1,0 +1,53 @@
+声明 watch_value(now:u64)->u64 {
+    如果(ticking) 返回 elapsed+(now-started);
+    返回 elapsed;
+};
+
+声明 activate(id:u32,now:u64)->void {
+    如果(id==RESET){
+        elapsed=0;
+        ticking=假;
+    } 又如果(id==PLAY){
+        如果(ticking) elapsed=watch_value(now);
+        否则 started=now;
+        ticking=!ticking;
+    }
+    invalidate(WATCH);
+};
+
+声明 clock_y()->i32 {
+    设 w:A3矩形* = &windows[WATCH];
+    返回 w->y+(w->h-52)*2/3-24;
+};
+
+声明 draw_watch(now:u64)->void {
+    设 w:A3矩形* = &windows[WATCH];
+    i32 cx=w->x+w->w/2,y=clock_y();
+    u64 tenths=watch_value(now)/10;
+    u32 m=u32(tenths/600%100),s=u32(tenths/10%60);
+    A3_计时数字(cx-70,y,m/10);
+    A3_计时数字(cx-43,y,m%10);
+    A3_计时数字(cx-22,y,10);
+    A3_计时数字(cx-1,y,s/10);
+    A3_计时数字(cx+26,y,s%10);
+    A3_计时数字(cx+47,y,11);
+    A3_计时数字(cx+68,y,u32(tenths%10));
+    设 caption:u8* = local_label(转换(u8*,"开始"),转换(u8*,"Start"));
+    如果(ticking) caption=local_label(转换(u8*,"暂停"),转换(u8*,"Pause"));
+    又如果(elapsed!=0) caption=local_label(转换(u8*,"继续"),转换(u8*,"Resume"));
+    A3_按钮(&controls[PLAY],caption,40,pressed==PLAY);
+    A3_按钮(&controls[RESET],local_label(转换(u8*,"重置"),转换(u8*,"Reset")),40,pressed==RESET);
+};
+
+声明 draw_notes()->void {
+    设 w:A3矩形* = &windows[NOTES];
+    A3_输入框绘制(&note,&controls[EDIT],local_label(转换(u8*,"写点什么…"),转换(u8*,"Write here...")));
+    i32 right=w->x+w->w-152,n=note.count;
+    A3_标签(right,w->y+12,local_label(转换(u8*," / 16384 字节"),转换(u8*," / 16384 B")));
+    若 {
+        right-=10;
+        A3_字符(right,w->y+14,u8(48+n%10));
+        n=n/10;
+    } 假如(n!=0);
+};
+

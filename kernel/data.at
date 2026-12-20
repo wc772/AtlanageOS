@@ -1,0 +1,414 @@
+// AOSFS2：两个独立的元数据副本，文件先写入另一组扇区，再提交新一代目录。
+预处理.有 META_SECTORS 11
+预处理.有 BANK_SECTORS 256
+预处理.有 DATA_MAGIC 0x325346534f41
+C结构 Entry {
+    name:u8[64]; bytes:u32; bank:u32; flags:u32; owner:u32;
+};
+C结构 DataDirectory {
+    magic:u64; generation:u64; checksum:u32; preferences:u8[12];
+    settings:u8[128]; accounts:u8[352];
+    files:Entry[64];
+};
+编译期断言(布局.大小(DataDirectory)==META_SECTORS*SECTOR_BYTES);
+编译期断言(布局.偏移(DataDirectory,files)==512);
+编译期断言(布局.偏移(DataDirectory,preferences)==20);
+编译期断言(MAX_FILE_BYTES==BANK_SECTORS*SECTOR_BYTES);
+DataDirectory documents,pending;
+usize directory_bank=0;
+u32 user_id=1;
+u8 transfer[131072];
+u8 transformed[131072];
+
+声明 path_length(name:u8*)->usize {
+    循环(usize i=0;i<NAME_BYTES;i++){如果(name[i]==0) 返回 i;}
+    返回 NAME_BYTES;
+};
+
+声明 valid_name(name:u8*)->bool {
+    usize part=0;
+    循环(usize i=0;i<NAME_BYTES;i++){
+        u8 c=name[i];
+        如果(c==0) 返回 part!=0;
+        如果(c==47){
+            如果(part==0) 返回 假;
+            part=0;
+            继续;
+        }
+        如果(!((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+            c==95 || c==45 || (c==46 && part!=0))) 返回 假;
+        part++;
+    }
+    返回 假;
+};
+
+声明 equal_path(a:u8*,b:u8*)->bool {
+    循环(usize i=0;i<NAME_BYTES;i++){
+        如果(a[i]!=b[i]) 返回 假;
+        如果(a[i]==0) 返回 真;
+    }
+    返回 假;
+};
+
+声明 child_of(path:u8*,parent:u8*)->bool {
+    usize i=0;
+    假如(i<NAME_BYTES && parent[i]!=0 && parent[i]==path[i]){i++;}
+    返回 i<NAME_BYTES && parent[i]==0 && path[i]==47;
+};
+
+声明 lookup(d:DataDirectory*,name:u8*)->usize {
+    循环(usize i=0;i<FS_SLOTS;i++){
+        如果(equal_path(d->files[i].name,name)) 返回 i;
+    }
+    返回 FS_SLOTS;
+};
+
+声明 has_parent(d:DataDirectory*,path:u8*)->bool {
+    u8 name[64];
+    usize end=path_length(path);
+    假如(end>0 && path[end-1]!=47){end--;}
+    如果(end==0) 返回 真;
+    内存.复制(name,path,end-1);
+    usize i=lookup(d,name);
+    返回 i<FS_SLOTS && (d->files[i].flags&(IS_DIR|IN_BIN))==IS_DIR;
+};
+
+// flags[8..15] 每个 UID 两位：默认、拒绝、读、读写。只读保护优先于显式授权。
+声明 permitted(f:Entry*,write:bool)->bool {
+    如果(user_id==0 || f->name[0]==0 || (write && (f->flags&READ_ONLY)!=0)) 返回 假;
+    如果(f->owner==user_id) 返回 真;
+    u32 mode=(f->flags>>(8+2*(user_id-1)))&3;
+    如果(mode==0) 返回 (f->flags&PRIVATE_FILE)==0;
+    返回 mode==3 || (mode==2 && !write);
+};
+声明 parents_allow(path:u8*,write:bool)->bool {
+    u8 prefix[64];
+    循环(usize j=0;j<NAME_BYTES && path[j]!=0;j++){
+        如果(path[j]==47){
+            usize slot=lookup(&documents,prefix);
+            如果(slot==FS_SLOTS || !permitted(&documents.files[slot],write)) 返回 假;
+        }
+        prefix[j]=path[j];
+    }
+    返回 真;
+};
+声明 can_read(f:Entry*)->bool {返回 permitted(f,假) && parents_allow(f->name,假);};
+声明 can_write(f:Entry*)->bool {返回 permitted(f,真) && parents_allow(f->name,真);};
+
+声明 directory_sum(d:DataDirectory*)->u32 {
+    设 bytes:u8* = 转换(u8*,d);
+    u64 a=1,b=0;
+    循环(usize i=0;i<布局.大小(DataDirectory);i++){
+        如果(i<16 || i>=20) a+=bytes[i];
+        b+=a;
+    }
+    返回 u32(((b%65521)<<16)|(a%65521));
+};
+// bank 的低位仍为副本号；高位置位时 1..30 存 CRC32 的低 30 位。0/1 为旧卷。
+声明 body_sum(data:u8*,size:usize)->u32 {
+    u32 crc=0xffffffff;
+    循环(usize i=0;i<size;i++){
+        crc^=data[i];
+        循环(u32 k=0;k<8;k++){
+            如果((crc&1)!=0) crc=(crc>>1)^0xedb88320;
+            否则 crc>>=1;
+        }
+    }
+    返回 0x80000000|((~crc)<<1);
+};
+
+声明 check_directory(d:DataDirectory*)->bool {
+    如果(d->magic!=DATA_MAGIC || d->generation==0 || d->checksum!=directory_sum(d)) 返回 假;
+    循环(usize i=0;i<FS_SLOTS;i++){
+        设 f:Entry* = &d->files[i];
+        如果(f->name[0]==0){
+            如果(f->bytes!=0 || f->bank!=0 || f->flags!=0 || f->owner!=0) 返回 假;
+            继续;
+        }
+        如果(!valid_name(f->name) || lookup(d,f->name)!=i || !has_parent(d,f->name) ||
+           f->bytes>MAX_FILE_BYTES || (f->bank>1 && (f->bank<0x80000000 || f->bytes==0)) ||
+           ((f->flags&0xffff00f0)!=0 &&
+           ((f->flags&0xfc00ffff)!=22 || ((f->flags&APP_TILE)==0 && f->flags>>18!=0))) ||
+           f->owner<1 || f->owner>4 || ((f->flags>>(8+2*(f->owner-1)))&3)!=0 ||
+           ((f->flags&IS_DIR)!=0 && f->bytes!=0)) 返回 假;
+    }
+    返回 真;
+};
+
+声明 metadata(d:DataDirectory*,bank:usize,op:u32)->bool {
+    // 最后写包含世代和校验的首扇区。
+    循环(usize i=META_SECTORS;i>0;i--){
+        如果(!block_io(&data_disk,op,bank*META_SECTORS+i-1,
+                     转换(u8*,d)+(i-1)*SECTOR_BYTES)) 返回 假;
+    }
+    返回 真;
+};
+
+声明 mount_data()->bool {
+    如果(data_disk.sectors!=2*(META_SECTORS+FS_SLOTS*BANK_SECTORS) ||
+       !metadata(&documents,0,BLK_READ) || !metadata(&pending,1,BLK_READ)) 返回 假;
+    bool a=check_directory(&documents),b=check_directory(&pending);
+    如果(!a && !b) 返回 假;
+    如果(b && (!a || pending.generation>documents.generation)){
+        内存.复制(&documents,&pending,布局.大小(DataDirectory));
+        directory_bank=1;
+    }
+    返回 真;
+};
+
+声明 stage_data()->void {内存.复制(&pending,&documents,布局.大小(DataDirectory));};
+声明 commit_data()->u64 {
+    pending.generation++;
+    pending.checksum=directory_sum(&pending);
+    如果(!check_directory(&pending)){serial_print(转换(u8*,"FS:INVALID_DIRECTORY\r\n"));返回 CALL_ERROR;}
+    如果(!metadata(&pending,directory_bank^1,BLK_WRITE)){serial_print(转换(u8*,"FS:DIRECTORY_WRITE\r\n"));返回 CALL_ERROR;}
+    如果(!block_io(&data_disk,BLK_FLUSH,0,空)){serial_print(转换(u8*,"FS:DIRECTORY_FLUSH\r\n"));返回 CALL_ERROR;}
+    directory_bank^=1;
+    内存.复制(&documents,&pending,布局.大小(DataDirectory));
+    返回 0;
+};
+
+声明 save_preferences(src:u8*)->u64 {
+    stage_data();
+    内存.复制(pending.preferences,src,PREF_BYTES);
+    返回 commit_data();
+};
+
+声明 bank_io(slot:usize,bank:usize,bytes:usize,op:u32,buf:u8*)->bool {
+    usize sector=2*META_SECTORS+(2*slot+bank)*BANK_SECTORS;
+    循环(usize pos=0;pos<bytes;pos+=SECTOR_BYTES){
+        如果(!block_io(&data_disk,op,sector+pos/SECTOR_BYTES,buf+pos)) 返回 假;
+    }
+    返回 真;
+};
+
+声明 fetch(name:u8*,limit:usize)->u64 {
+    如果(!valid_name(name)) 返回 BAD_NAME;
+    usize i=lookup(&documents,name);
+    如果(i==FS_SLOTS) 返回 NOT_FOUND;
+    设 f:Entry* = &documents.files[i];
+    如果((f->flags&IN_BIN)!=0) 返回 NOT_FOUND;
+    如果((f->flags&IS_DIR)!=0 || !can_read(f)) 返回 ACCESS_DENIED;
+    如果(f->bytes>limit) 返回 LIMIT_EXCEEDED;
+    如果(!bank_io(i,f->bank&1,f->bytes,BLK_READ,transfer)) 返回 CALL_ERROR;
+    如果(f->bank>1 && (f->bank&0xfffffffe)!=body_sum(transfer,f->bytes)) 返回 BAD_DATA;
+    返回 f->bytes;
+};
+
+声明 store(name:u8*,src:u8*,bytes:usize,create:bool,flags:u32)->u64 {
+    如果(!valid_name(name) || !has_parent(&documents,name)) 返回 BAD_NAME;
+    如果(!parents_allow(name,真)) 返回 ACCESS_DENIED;
+    如果(bytes>MAX_FILE_BYTES) 返回 LIMIT_EXCEEDED;
+    usize i=lookup(&documents,name);
+    bool fresh=i==FS_SLOTS;
+    如果(fresh){
+        i=lookup(&documents,转换(u8*,""));
+        如果(i==FS_SLOTS) 返回 DISK_FULL;
+    } 否则 {
+        设 old:Entry* = &documents.files[i];
+        如果((old->flags&IN_BIN)!=0) 返回 IN_TRASH;
+        如果(create) 返回 ALREADY_EXISTS;
+        如果(!can_write(old) || (old->flags&IS_DIR)!=0) 返回 ACCESS_DENIED;
+    }
+    stage_data();
+    设 f:Entry* = &pending.files[i];
+    如果(fresh){
+        内存.复制(f->name,name,path_length(name)+1);
+        f->owner=user_id;
+        f->flags=flags;
+    }
+    f->bytes=u32(bytes);
+    f->bank=(f->bank^1)&1;
+    如果(bytes!=0){
+        如果(src!=transfer) 内存.复制(transfer,src,bytes);
+        如果(bytes%512!=0) 内存.清零(transfer+bytes,512-bytes%512);
+        如果(!bank_io(i,f->bank,bytes,BLK_WRITE,transfer)){serial_print(转换(u8*,"FS:BODY_WRITE\r\n"));返回 CALL_ERROR;}
+        如果(!block_io(&data_disk,BLK_FLUSH,0,空)){serial_print(转换(u8*,"FS:BODY_FLUSH\r\n"));返回 CALL_ERROR;}
+        f->bank|=body_sum(transfer,bytes);
+    }
+    如果(commit_data()!=0) 返回 CALL_ERROR;
+    返回 bytes;
+};
+
+声明 recycle(name:u8*,remove:bool)->u64 {
+    如果(!valid_name(name)) 返回 BAD_NAME;
+    usize i=lookup(&documents,name);
+    如果(i==FS_SLOTS) 返回 NOT_FOUND;
+    设 f:Entry* = &documents.files[i];
+    如果(!can_write(f)) 返回 ACCESS_DENIED;
+    如果(((f->flags&IN_BIN)!=0)==remove) 返回 NOT_FOUND;
+    如果(remove && (f->flags&IS_DIR)!=0){
+        循环(usize k=0;k<FS_SLOTS;k++){
+            如果(child_of(documents.files[k].name,name)) 返回 NOT_EMPTY;
+        }
+    }
+    stage_data();
+    pending.files[i].flags^=IN_BIN;
+    如果(commit_data()!=0) 返回 CALL_ERROR;
+    如果(remove) serial_value(转换(u8*,"AOS:TRASH="),i);
+    否则 serial_value(转换(u8*,"AOS:RESTORE="),i);
+    返回 0;
+};
+
+声明 move_path(src:u8*,dst:u8*)->u64 {
+    如果(!valid_name(dst) || !has_parent(&documents,dst) || child_of(dst,src)) 返回 BAD_NAME;
+    如果(!parents_allow(dst,真)) 返回 ACCESS_DENIED;
+    usize from=path_length(src),to=path_length(dst);
+    stage_data();
+    循环(usize i=0;i<FS_SLOTS;i++){
+        设 f:Entry* = &documents.files[i];
+        如果(!equal_path(f->name,src) && !child_of(f->name,src)) 继续;
+        如果(!can_write(f)) 返回 ACCESS_DENIED;
+        usize suffix=path_length(f->name)-from;
+        如果(to+suffix>=NAME_BYTES) 返回 BAD_NAME;
+        设 name:u8* = pending.files[i].name;
+        内存.清零(name,NAME_BYTES);
+        内存.复制(name,dst,to);
+        内存.复制(name+to,f->name+from,suffix);
+        如果(lookup(&documents,name)!=FS_SLOTS) 返回 ALREADY_EXISTS;
+    }
+    返回 commit_data();
+};
+
+// ARL1：四字节标记，原始长度，随后是 (重复次数, 字节) 对。
+声明 archive(bytes:usize,unpack:bool)->usize {
+    usize pos=0,out=0;
+    如果(unpack){
+        如果(bytes<8 || bytes%2!=0 || 内存.读32(transfer)!=0x314c5241) 返回 BAD_NAME;
+        pos=8;
+        假如(pos<bytes){
+            usize count=transfer[pos];
+            如果(count==0 || count>MAX_FILE_BYTES-out) 返回 LIMIT_EXCEEDED;
+            内存.填充(transformed+out,transfer[pos+1],count);
+            out+=count;
+            pos+=2;
+        }
+        如果(out!=内存.读32(transfer+4)) 返回 BAD_NAME;
+        返回 out;
+    }
+    内存.写32(transformed,0x314c5241);
+    内存.写32(transformed+4,u32(bytes));
+    out=8;
+    假如(pos<bytes){
+        usize count=1;
+        假如(count<255 && pos+count<bytes && transfer[pos+count]==transfer[pos]){count++;}
+        如果(out+2>MAX_FILE_BYTES) 返回 LIMIT_EXCEEDED;
+        transformed[out++]=u8(count);
+        transformed[out++]=transfer[pos];
+        pos+=count;
+    }
+    返回 out;
+};
+
+声明 file_operation(cmd:FileOperation*,op:usize)->u64 {
+    如果(op==OP_EMPTY){
+        stage_data();
+        循环(usize k=0;k<FS_SLOTS;k++){
+            设 item:Entry* = &pending.files[k];
+            如果((item->flags&IN_BIN)!=0 && can_write(item)) 内存.清零(item,布局.大小(Entry));
+        }
+        返回 commit_data();
+    }
+    如果(!valid_name(cmd->src)) 返回 BAD_NAME;
+    如果(op==OP_EXAMPLE){
+        usize n=read_program(转换(u8*,"seed.at"));
+        如果(n==0 || n>TEXT_BYTES) 返回 CALL_ERROR;
+        u64 r=store(cmd->src,image_buffer,n,真,PRIVATE_FILE);
+        如果(r==n) 返回 0;
+        返回 r;
+    }
+    如果(op==OP_INSTALL) 返回 install_app(cmd->src);
+    如果(op==OP_MKDIR) 返回 store(cmd->src,空,0,真,IS_DIR);
+    usize i=lookup(&documents,cmd->src);
+    如果(i==FS_SLOTS) 返回 NOT_FOUND;
+    设 f:Entry* = &documents.files[i];
+    如果(!can_read(f)) 返回 ACCESS_DENIED;
+    如果(op==OP_SHORTCUT){
+        如果(running->pid!=WINDOW_PID || (f->flags&INSTALLED_FILE)==0 || f->owner!=user_id) 返回 ACCESS_DENIED;
+        stage_data();
+        u32 flags=INSTALLED_FILE|PRIVATE_FILE|READ_ONLY;
+        如果(cmd->dst[0]!=0) flags|=APP_PIN;
+        如果(cmd->dst[1]!=255) flags|=APP_TILE|(u32(cmd->dst[1])<<18);
+        pending.files[i].flags=flags;
+        返回 commit_data();
+    }
+    如果(op==OP_UNINSTALL){
+        如果((f->flags&INSTALLED_FILE)==0 || f->owner!=user_id) 返回 ACCESS_DENIED;
+        循环(usize j=SERVICE_COUNT;j<TASK_COUNT;j++){
+            如果(tasks[j].root!=0 && equal_path(tasks[j].image,f->name)) 返回 ACCESS_DENIED;
+        }
+        stage_data();内存.清零(&pending.files[i],布局.大小(Entry));
+        返回 commit_data();
+    }
+    如果(op==OP_ERASE){
+        如果((f->flags&IN_BIN)==0 || !can_write(f)) 返回 ACCESS_DENIED;
+        stage_data();
+        内存.清零(&pending.files[i],布局.大小(Entry));
+        返回 commit_data();
+    }
+    如果((f->flags&IN_BIN)!=0) 返回 IN_TRASH;
+    如果((op>=OP_READONLY && op<=OP_PUBLIC) || op==OP_ACL){
+        如果(f->owner!=user_id || (f->flags&INSTALLED_FILE)!=0 || !parents_allow(f->name,真)) 返回 ACCESS_DENIED;
+        stage_data();
+        如果(op==OP_ACL){
+            u32 uid=cmd->dst[0],access=cmd->dst[1];
+            如果(uid==0 || uid>account_count || uid==user_id || access>3) 返回 BAD_NAME;
+            u32 shift=8+2*(uid-1);
+            pending.files[i].flags=(f->flags&~(u32(3)<<shift))|(access<<shift);
+        }
+        如果(op==OP_READONLY) pending.files[i].flags|=READ_ONLY;
+        如果(op==OP_WRITABLE) pending.files[i].flags&=0xfffffffd;
+        如果(op==OP_PRIVATE) pending.files[i].flags|=PRIVATE_FILE;
+        如果(op==OP_PUBLIC) pending.files[i].flags&=0xfffffffb;
+        返回 commit_data();
+    }
+    如果(op==OP_MOVE) 返回 move_path(cmd->src,cmd->dst);
+    如果(op!=OP_COPY && op!=OP_PACK && op!=OP_UNPACK) 返回 CALL_ERROR;
+    usize size=fetch(cmd->src,MAX_FILE_BYTES);
+    如果(size>MAX_FILE_BYTES) 返回 size;
+    设 src:u8* = transfer;
+    如果(op!=OP_COPY){
+        size=archive(size,op==OP_UNPACK);
+        如果(size>MAX_FILE_BYTES) 返回 size;
+        src=transformed;
+    }
+    u32 flags=f->flags&PRIVATE_FILE;
+    如果((f->flags&0xff00)!=0) flags=PRIVATE_FILE;
+    u64 result=store(cmd->dst,src,size,真,flags);
+    如果(result==size) 返回 0;
+    返回 result;
+};
+
+声明 install_app(package:u8*)->u64 {
+    usize size=fetch(package,MAX_FILE_BYTES);
+    如果(size==NOT_FOUND && (equal_path(package,转换(u8*,"hello.aop")) ||
+       equal_path(package,转换(u8*,"counter.aop")))){
+        size=read_program(package);
+        如果(size>MAX_FILE_BYTES) 返回 CALL_ERROR;
+        内存.复制(transfer,image_buffer,size);
+    }
+    如果(size>MAX_FILE_BYTES) 返回 size;
+    返回 install_payload(size);
+};
+声明 install_payload(size:usize)->u64 {
+    如果(size<576 || size>MAX_FILE_BYTES || 内存.读64(transfer)!=0x31505041534f41 || 内存.读32(transfer+8)!=size-64 ||
+       !program_name(transfer+16)) 返回 BAD_NAME;
+    u64 a=1,b=0;
+    循环(usize i=16;i<size;i++){a+=transfer[i];b+=a;}
+    如果(内存.读32(transfer+12)!=((b%65521)<<16 | (a%65521))) 返回 CALL_ERROR;
+    u8 name[64];
+    内存.复制(name,transfer+16,24);
+    usize n=path_length(name);
+    如果(n<6 || !equal_path(name+n-5,转换(u8*,".user")) ||
+       equal_path(name,转换(u8*,"sample.user")) || equal_path(name,转换(u8*,"atvm.user"))) 返回 BAD_NAME;
+    设 pe:PeHeader* = pe_header(transfer+64,size-64);
+    如果(pe==空 || pe->preferred!=USER_BASE || pe->image_bytes>0x3c0000) 返回 CALL_ERROR;
+    设 sections:Section* = 转换(Section*,pe+1);
+    循环(i=0;i<pe->section_count;i++){
+        如果((sections[i].flags&0xa0000000)==0xa0000000) 返回 ACCESS_DENIED;
+    }
+    内存.移动(transfer,transfer+64,size-64);
+    u64 result=store(name,transfer,size-64,真,INSTALLED_FILE|PRIVATE_FILE|READ_ONLY);
+    如果(result==size-64) 返回 0;
+    返回 result;
+};

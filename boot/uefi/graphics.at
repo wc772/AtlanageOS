@@ -1,0 +1,38 @@
+// 可选的 ESP 配置：两个小端 u32。只接受 GOP 枚举且可直接绘制的精确模式。
+声明 choose_mode(boot:BootServices*,image:p)->void {
+    设 cfg:File* = open_boot_file(boot,image,转换(u8*,"\\AOS\\DISPLAY.BIN"));
+    如果(cfg==空) 返回;
+    u32 dims[2];
+    usize bytes=8;
+    u64 result=cfg->read(cfg,&bytes,dims);
+    cfg->close(cfg);
+    如果(result!=0 || bytes!=8 || dims[0]<640 || dims[0]>1920 || dims[1]<480 || dims[1]>1080) 返回;
+    p output=空;
+    如果(boot->locate(&gop_guid,空,&output)!=0 || output==空) 返回;
+    设 g:Gop* = 转换(Gop*,output);
+    如果(g->mode==空) 返回;
+    循环(u32 i=0;i<g->mode->count && i<512;i++){
+        设 m:ModeInfo* = 空;
+        usize n=0;
+        如果(g->query(g,i,&n,&m)!=0 || m==空) 继续;
+        bool ok=n>=布局.大小(ModeInfo) && m->format<=1 && m->width==dims[0] && m->height==dims[1];
+        boot->free_pool(m);
+        如果(ok){g->set_mode(g,i);返回;}
+    }
+};
+
+声明 find_display(boot:BootServices*,fb:Framebuffer*)->bool {
+    p output=空;
+    如果(boot->locate(&gop_guid,空,&output)!=0 || output==空) 返回 假;
+    设 mode:GopMode* = 转换(Gop*,output)->mode;
+    如果(mode==空 || mode->info==空 || mode->info_bytes<布局.大小(ModeInfo)) 返回 假;
+    fb->base=mode->base;
+    fb->bytes=mode->bytes;
+    fb->width=mode->info->width;
+    fb->height=mode->info->height;
+    fb->stride=mode->info->stride;
+    fb->format=mode->info->format;
+    如果(valid_fb(fb)) 返回 真;
+    内存.清零(fb,布局.大小(Framebuffer));
+    返回 假;
+};

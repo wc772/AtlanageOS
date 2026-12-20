@@ -1,0 +1,183 @@
+// PIIX3 UHCI，端口 1/2 上直连的 HID Boot 键盘或鼠标。控制传输在启动时串行执行。
+导入.文件("xhci.at");
+对齐(4096) u32 usb_frames[1024];
+对齐(4096) u8 uhci[4096];
+u32 usb_protocol[2],usb_speed[2],usb_toggle[2];
+u8 last_keys[8];
+u16 usb_port=0;
+bool usb_online=假;
+u32 hid_events=0;
+
+声明 usb_delay(ticks:u64)->void {
+    u64 target=system_ticks+ticks;
+    假如(system_ticks<target){不安全 {硬件.停机();}}
+};
+声明 usb_td(at:u32,next:u32,token:u32,buf:u32,low:u32)->void {
+    内存.写32(uhci+at,next);
+    内存.写32(uhci+at+4,0x188007ff|low);
+    内存.写32(uhci+at+8,token);
+    内存.写32(uhci+at+12,u32(usize(uhci)+buf));
+};
+声明 usb_control(port:u32,addr:u32,request_type:u16,value:u16,len:u32)->bool {
+    u32 base=u32(usize(uhci)),low=usb_speed[port];
+    内存.写16(uhci+256,request_type);内存.写16(uhci+258,value);
+    内存.写16(uhci+260,0);内存.写16(uhci+262,u16(len));
+    usb_td(32,(base+48)|4,0x00e0002d|(addr<<8),256,low);
+    u32 last=48,toggle=1;
+    循环(u32 offset=0;offset<len;offset+=8){
+        u32 take=len-offset;
+        如果(take>8) take=8;
+        usb_td(last,(base+last+16)|4,0x69|(addr<<8)|(toggle<<19)|((take-1)<<21),272+offset,low);
+        toggle^=1;last+=16;
+    }
+    u32 status=0x69;
+    如果(len!=0) status=0xe1;
+    usb_td(last,1,0xffe80000|(addr<<8)|status,0,low);
+    内存.屏障();内存.易失写32(uhci+4,base+32);
+    u64 deadline=system_ticks+30;
+    假如((内存.易失读32(uhci+4)&1)==0){
+        如果(system_ticks>=deadline){
+            内存.易失写32(uhci+4,1);usb_delay(2);返回 假;
+        }
+        不安全 {硬件.停机();}
+    }
+    内存.屏障();
+    循环(u32 pos=32;pos<=last;pos+=16){
+        如果((内存.易失读32(uhci+pos+4)&0x00fe0000)!=0) 返回 假;
+    }
+    返回 真;
+};
+声明 usb_detect(port:u32)->u32 {
+    u16 reg=u16(usb_port+16+port*2);
+    不安全 {
+        如果((硬件.读端口16(reg)&1)==0) 返回 0;
+        硬件.写端口16(reg,0x200);usb_delay(6);
+        硬件.写端口16(reg,0);usb_delay(2);
+        硬件.写端口16(reg,0xe);usb_delay(2);
+        u16 state=硬件.读端口16(reg);
+        如果((state&5)!=5) 返回 0;
+        如果((state&256)!=0) usb_speed[port]=0x4000000;
+    }
+    u32 addr=port+1;
+    如果(!usb_control(port,0,0x0500,u16(addr),0)) 返回 0;
+    usb_delay(1);
+    如果(!usb_control(port,addr,0x0680,0x0200,34)) 返回 0;
+    设 config:u8* = uhci+272;
+    如果(config[0]!=9 || config[1]!=2 || config[4]!=1 || config[14]!=3 || config[15]!=1 ||
+       (config[16]!=1 && config[16]!=2) || config[28]!=5 || config[29]!=129 || config[30]!=3) 返回 0;
+    u32 protocol=config[16];
+    如果(!usb_control(port,addr,0x0900,config[5],0) || !usb_control(port,addr,0x0b21,0,0)) 返回 0;
+    返回 protocol;
+};
+声明 usb_arm(port:u32)->void {
+    u32 at=512+port*16,token=0x8069|((port+1)<<8)|(usb_toggle[port]<<19);
+    如果(usb_protocol[port]==1) token|=7<<21;
+    否则 token|=3<<21;
+    usb_td(at,1,token,576+port*8,usb_speed[port]);
+    内存.屏障();内存.易失写32(uhci+16*port+4,u32(usize(uhci)+at));
+};
+声明 usb_init()->void {
+    如果(pci_read(10,0)==0x000d1b36){xhci_init();返回;}
+    如果(pci_read(10,0)!=0x70208086 || usize(uhci)+4096>0xffffffff ||
+       usize(usb_frames)+4096>0xffffffff) 返回;
+    usb_port=pci_port(10,32);
+    如果(usb_port==0) 返回;
+    pci_enable(10);
+    不安全 {
+        硬件.写端口16(usb_port,2);usb_delay(2);
+        硬件.写端口16(u16(usb_port+4),0);
+        硬件.写端口16(u16(usb_port+6),0);
+        硬件.写端口32(u16(usb_port+8),u32(usize(usb_frames)));
+        循环(usize j=0;j<1024;j++){usb_frames[j]=u32(usize(uhci))|2;}
+        内存.写64(uhci,0x100000001);内存.写64(uhci+16,0x100000001);
+        内存.屏障();硬件.写端口16(usb_port,0xc1);
+    }
+    循环(u32 i=0;i<2;i++){usb_protocol[i]=usb_detect(i);}
+    内存.易失写32(uhci,u32(usize(uhci)+16)|2);
+    循环(i=0;i<2;i++){如果(usb_protocol[i]!=0) usb_arm(i);}
+    serial_value(转换(u8*,"USB:HID="),usb_protocol[0]+usb_protocol[1]*16);
+    usb_online=真;
+};
+
+声明 usb_key(code:u8,mods:u8)->u8 {
+    bool shift=(mods&0x22)!=0;
+    如果(code==41 && (mods&0x11)!=0) 返回 KEY_APPS;
+    如果(code==25 && (mods&0x11)!=0 && (mods&0x44)!=0) 返回 KEY_CLIPBOARD;
+    如果(code==70) 返回 KEY_SCREENSHOT;
+    如果(code==22 && shift && (mods&0x99)!=0) 返回 KEY_SNIP;
+    如果((mods&0x44)!=0 && code==43) 返回 KEY_SWITCH;
+    如果((mods&0x44)!=0 && code==61) 返回 KEY_CLOSE;
+    如果((mods&0x99)!=0 && code==43) 返回 KEY_OVERVIEW;
+    如果((mods&0x11)!=0 && (code==79 || code==80)){
+        如果(shift){如果(code==80) 返回 KEY_SEND_PREV;返回 KEY_SEND_NEXT;}
+        如果(code==80) 返回 KEY_DESK_PREV;
+        返回 KEY_DESK_NEXT;
+    }
+    如果((mods&0x88)!=0){
+        如果(code>=4 && code<=29) 返回 system_combo(u8(97+code-4));
+        如果(code==80) 返回 KEY_SNAP_LEFT;
+        如果(code==79) 返回 KEY_SNAP_RIGHT;
+        如果(code==82) 返回 KEY_MAXIMIZE;
+        如果(code==81) 返回 KEY_MINIMIZE;
+    }
+    如果(shift && code==80) 返回 KEY_SELECT_LEFT;
+    如果(shift && code==79) 返回 KEY_SELECT_RIGHT;
+    如果(code>=4 && code<=29){
+        如果((mods&0x11)!=0) 返回 control_combo(u8(97+code-4));
+        如果(shift!=caps_lock) 返回 u8(65+code-4);
+        返回 u8(97+code-4);
+    }
+    如果(code>=30 && code<=39){
+        如果(shift) 返回 转换(u8*,"!@#$%^&*()")[code-30];
+        返回 转换(u8*,"1234567890")[code-30];
+    }
+    如果(code>=40 && code<=44){u8 basic[5]=[10,1,8,9,32];返回 basic[code-40];}
+    如果(code>=45 && code<=56){
+        如果(shift) 返回 转换(u8*,"_+{}||:\"~<>?")[code-45];
+        返回 转换(u8*,"-=[]\\#;'`,./")[code-45];
+    }
+    如果(code==57) caps_lock=!caps_lock;
+    如果(code>=58 && code<=61) 返回 u8(KEY_F1+code-58);
+    如果(code>=62 && code<=69) 返回 u8(KEY_APPS+code-62);
+    如果(code==74) 返回 KEY_HOME;
+    如果(code==76) 返回 KEY_DELETE;
+    如果(code==77) 返回 KEY_END;
+    如果(code>=79 && code<=82){u8 arrows[4]=[129,128,134,133];返回 arrows[code-79];}
+    返回 0;
+};
+bool hid_meta_tap=假;
+声明 hid_report(protocol:u32,data:u8*,length:u32)->void {
+        如果(protocol==1 && length==8){
+            如果((data[0]&0x88)!=0 && (last_keys[0]&0x88)==0) hid_meta_tap=真;
+            如果((data[0]&0x88)==0 && hid_meta_tap){queue_key(KEY_APPS);hid_meta_tap=假;}
+            循环(u32 j=2;j<8;j++){
+                如果(data[j]==0) 继续;
+                hid_meta_tap=假;
+                bool old=假;
+                循环(u32 k=2;k<8;k++){如果(last_keys[k]==data[j]) old=真;}
+                如果(!old){
+                    u8 key=usb_key(data[j],data[0]);
+                    如果(key!=0){queue_key(key);hid_events++;}
+                }
+            }
+            内存.复制(last_keys,data,8);
+        } 又如果(protocol==2 && length>=3 && length<=4){
+            u64 event=EV_POINTER;
+            如果((data[0]&1)!=0) event|=EV_LEFT_DOWN;
+            如果((data[0]&2)!=0) event|=EV_RIGHT_DOWN;
+            queue_key(event|(u64(u16(i16(i8(data[1]))))<<16)|(u64(u16(i16(i8(data[2]))))<<32));
+            hid_events++;
+        }
+};
+声明 usb_poll()->void {
+    如果(!usb_online) 返回;
+    如果(x_base!=0){xhci_poll();返回;}
+    循环(u32 i=0;i<2;i++){
+        如果(usb_protocol[i]==0 || (内存.易失读32(uhci+16*i+4)&1)==0) 继续;
+        内存.屏障();
+        u32 state=内存.易失读32(uhci+516+16*i);
+        如果((state&0xfe0000)!=0){usb_protocol[i]=0;继续;}
+        hid_report(usb_protocol[i],uhci+576+i*8,(state&2047)+1);
+        usb_toggle[i]^=1;usb_arm(i);
+    }
+};

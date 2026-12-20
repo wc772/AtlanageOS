@@ -1,0 +1,148 @@
+// AOSFS 卷头 20..31，按稳定 ID 保存。网格高半字节是列，低半字节是行。
+预处理.有 ALL_APPS 127
+预处理.有 CORE_APPS 31
+C结构 Preferences {
+    signature:u8;
+    version:u8;
+    installed_mask:u8;
+    pins:u8;
+    tiles:u8[7];
+    check:u8;
+};
+编译期断言(布局.大小(Preferences)==PREF_BYTES);
+编译期断言(ALL_APPS==(1<<APP_COUNT)-1);
+编译期断言(CORE_APPS==(1<<NOTES)-1);
+Preferences prefs;
+bool save_failed=假;
+i32 tile_w=0,columns=0,rows=0;
+
+声明 installed(id:u32)->bool {
+    如果(id>=OPTIONS && id<=WEB) 返回 真;
+    如果(id>=PACKAGE_BASE && id<CATALOG_END) 返回 (files.items[id-PACKAGE_BASE].flags&INSTALLED_FILE)!=0;
+    返回 id<APP_COUNT && (prefs.installed_mask&(1<<id))!=0;
+};
+声明 pinned(id:u32)->bool {
+    如果(id>=OPTIONS && id<=WEB) 返回 (settings.layout&(1<<(id-OPTIONS)))!=0;
+    如果(id>=PACKAGE_BASE && id<CATALOG_END) 返回 (files.items[id-PACKAGE_BASE].flags&APP_PIN)!=0;
+    返回 id<APP_COUNT && (prefs.pins&(1<<id))!=0;
+};
+声明 app_tile(id:u32)->u8 {
+    如果(id<APP_COUNT) 返回 prefs.tiles[id];
+    如果(id>=OPTIONS && id<=WEB) 返回 u8(settings.tiles[id-OPTIONS]-1);
+    如果(id>=PACKAGE_BASE && installed(id)) 返回 app_tiles[id-PACKAGE_BASE];
+    返回 NO_TILE;
+};
+声明 package_layout(id:u32,pin:bool,tile:u8)->void {
+    如果(!installed(id)) 返回;
+    FileOperation cmd;
+    内存.复制(cmd.src,files.items[id-PACKAGE_BASE].name,NAME_BYTES);
+    如果(pin) cmd.dst[0]=1;
+    cmd.dst[1]=tile;
+    save_failed=request(SYS_FILE_OP,usize(&cmd),OP_SHORTCUT)!=0;
+    read_directory();redraw();
+};
+
+声明 pref_check(record:Preferences*)->u8 {
+    设 bytes:u8* = 转换(u8*,record);
+    u32 sum=0;
+    循环(u32 i=0;i<PREF_BYTES-1;i++){sum=(sum*31+bytes[i])&255;}
+    返回 u8(sum);
+};
+
+声明 tile_rect(tile:u8,box:A3矩形*)->void {
+    A3_矩形(box,8+i32(tile>>4)*tile_w,canvas_h-112-i32(tile&15)*110,tile_w,96);
+};
+
+声明 available(tile:u8,id:u32)->bool {
+    如果(i32(tile>>4)>=columns || i32(tile&15)>=rows) 返回 假;
+    循环(u32 i=0;i<CATALOG_END;i++){
+        如果(i!=id && app_tile(i)==tile) 返回 假;
+    }
+    返回 真;
+};
+
+声明 first_space(id:u32)->u8 {
+    循环(i32 x=0;x<columns;x++){
+        循环(i32 y=0;y<rows;y++){
+            u8 tile=u8(x*16+y);
+            如果(available(tile,id)) 返回 tile;
+        }
+    }
+    返回 NO_TILE;
+};
+
+声明 load_preferences()->void {
+    columns=(canvas_w-8)/104;
+    tile_w=lower(108,(canvas_w-8)/columns);
+    rows=(canvas_h-BAR-2)/110;
+    如果(request(SYS_PREFERENCES,usize(&prefs),0)!=0 || prefs.signature!=65 ||
+       prefs.version!=1 || prefs.check!=pref_check(&prefs) ||
+       (prefs.installed_mask&CORE_APPS)!=CORE_APPS || prefs.installed_mask>ALL_APPS){
+        prefs.signature=65;
+        prefs.version=1;
+        prefs.installed_mask=ALL_APPS;
+        prefs.pins=ALL_APPS-(1<<PC)-(1<<TRASH);
+        内存.填充(prefs.tiles,NO_TILE,APP_COUNT);
+        prefs.tiles[PC]=0;
+        prefs.tiles[FILES]=1;
+        prefs.tiles[TRASH]=2;
+    }
+    prefs.pins&=prefs.installed_mask;
+    循环(u32 j=OPTIONS;j<=WEB;j++){
+        如果(app_tile(j)!=NO_TILE && !available(app_tile(j),j)) settings.tiles[j-OPTIONS]=u8(first_space(j)+1);
+    }
+    循环(u32 id=0;id<APP_COUNT;id++){
+        如果(!installed(id)) prefs.tiles[id]=NO_TILE;
+        又如果(prefs.tiles[id]!=NO_TILE && !available(prefs.tiles[id],id))
+            prefs.tiles[id]=first_space(id);
+    }
+};
+
+// 只有目录写入并刷新成功后才发布新状态。
+声明 commit_preferences(next:Preferences*)->void {
+    next->check=pref_check(next);
+    save_failed=request(SYS_PREFERENCES,usize(next),1)!=0;
+    如果(!save_failed){
+        u8 old_mask=prefs.installed_mask;
+        bool changed=old_mask!=next->installed_mask;
+        内存.复制(&prefs,next,PREF_BYTES);
+        如果(changed){
+            index_apps();
+            如果(next->installed_mask>old_mask) notify(NOTICE_INSTALL);否则 notify(NOTICE_REMOVE);
+        }
+    }
+    redraw();
+};
+
+声明 change_pin(id:u32)->void {
+    如果(id>=OPTIONS && id<=WEB){
+        settings.layout^=u8(1<<(id-OPTIONS));write_settings();redraw();返回;
+    }
+    如果(id>=PACKAGE_BASE){package_layout(id,!pinned(id),app_tile(id));返回;}
+    Preferences next;
+    内存.复制(&next,&prefs,PREF_BYTES);
+    next.pins^=u8(1<<id);
+    commit_preferences(&next);
+};
+
+声明 place_tile(id:u32,tile:u8)->void {
+    如果(app_tile(id)==tile || (tile!=NO_TILE && !available(tile,id))) 返回;
+    如果(id>=OPTIONS && id<=WEB){
+        settings.tiles[id-OPTIONS]=u8(tile+1);write_settings();redraw();返回;
+    }
+    如果(id>=PACKAGE_BASE){package_layout(id,pinned(id),tile);返回;}
+    Preferences next;
+    内存.复制(&next,&prefs,PREF_BYTES);
+    next.tiles[id]=tile;
+    commit_preferences(&next);
+};
+
+声明 change_install(id:u32)->void {
+    如果(id<NOTES || id>=APP_COUNT || apps[id].opened) 返回;
+    Preferences next;
+    内存.复制(&next,&prefs,PREF_BYTES);
+    next.installed_mask^=u8(1<<id);
+    next.pins&=next.installed_mask;
+    next.tiles[id]=NO_TILE;
+    commit_preferences(&next);
+};

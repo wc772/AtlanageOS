@@ -1,0 +1,100 @@
+// 四级 4 KiB 恒等映射。只映射受管 RAM、交接区、内核和使用中的设备。
+预处理.有 PTE_ADDR 0x000ffffffffff000
+预处理.有 PTE_WRITE 2
+预处理.有 PTE_NX 0x8000000000000000
+预处理.有 RAM_RW PTE_WRITE|PTE_NX
+预处理.有 DEVICE_RW RAM_RW|0x18
+预处理.有 IOAPIC_BASE 0xfec00000
+预处理.有 LAPIC_BASE 0xfee00000
+usize kernel_cr3=0;
+
+声明 page_slot(addr:usize,create:bool)->u64* {
+    设 table:u64* = 转换(u64*,kernel_cr3);
+    循环(u32 shift=39;shift>12;shift-=9){
+        usize index=(addr>>shift)&511;
+        如果(table[index]==0){
+            如果(!create) 返回 空;
+            usize child=page_alloc();
+            如果(child==0) 返回 空;
+            table[index]=child|3;
+        }
+        table=转换(u64*,table[index]&PTE_ADDR);
+    }
+    返回 table+((addr>>12)&511);
+};
+
+声明 map_range(base:usize,bytes:usize,flags:usize)->bool {
+    如果(base<PAGE_BYTES || base+bytes<=base || base+bytes>0x800000000000) 返回 假;
+    循环(usize addr=base&PTE_ADDR;addr<base+bytes;addr+=PAGE_BYTES){
+        设 slot:u64* = page_slot(addr,真);
+        如果(slot==空 || *slot!=0) 返回 假;
+        *slot=addr|flags|1;
+    }
+    返回 真;
+};
+
+// 引导器已检查 PE 布局。按节设置读写、执行权限，拒绝同时可写和可执行的页。
+声明 map_image(info:BootInfo*)->bool {
+    设 base:u8* = 转换(u8*,info->image);
+    usize pe=内存.读32(base+60);
+    如果(pe+264>info->image_bytes) 返回 假;
+    usize count=内存.读16(base+pe+6),header=内存.读32(base+pe+84);
+    如果(count>32 || pe+264+40*count>header || header>info->image_bytes ||
+       !map_range(info->image,header,PTE_NX)) 返回 假;
+    循环(usize i=0;i<count;i++){
+        设 section:u8* = base+pe+264+i*40;
+        usize rva=内存.读32(section+12),length=内存.读32(section+8);
+        u32 flags=内存.读32(section+36);
+        如果(rva%PAGE_BYTES!=0 || rva+length>info->image_bytes ||
+           (flags&0xa0000000)==0xa0000000) 返回 假;
+        usize mode=PTE_NX;
+        如果((flags&0x20000000)!=0) mode=0;
+        如果((flags&0x80000000)!=0) mode=RAM_RW;
+        如果(!map_range(info->image+rva,length,mode)) 返回 假;
+    }
+    返回 真;
+};
+
+声明 build_tables(info:BootInfo*)->bool {
+    kernel_cr3=page_alloc();
+    如果(kernel_cr3==0 || !map_image(info) ||
+       !map_range(info->stack,info->stack_bytes,RAM_RW) ||
+       !map_range(usize(info),PAGE_BYTES,RAM_RW) ||
+       !map_range(info->map,info->map_capacity,PTE_NX) ||
+       !map_range(IOAPIC_BASE,PAGE_BYTES,DEVICE_RW) ||
+       !map_range(LAPIC_BASE,PAGE_BYTES,DEVICE_RW)) 返回 假;
+    如果(info->fb.base!=0 && !map_range(info->fb.base,info->fb.bytes,DEVICE_RW)) 返回 假;
+    如果(info->ap_page!=0 && !map_range(info->ap_page,PAGE_BYTES,RAM_RW)) 返回 假;
+    如果(info->facs!=0){
+        usize page=info->facs&PTE_ADDR;
+        如果(!reserved(info,10,page,PAGE_BYTES) || !map_range(page,PAGE_BYTES,RAM_RW)) info->facs=0;
+    }
+    如果(info->programs_base!=0 && !map_range(info->programs_base,PROGRAM_MAPPING,PTE_NX)) 返回 假;
+    如果(info->live_base!=0 && !map_range(info->live_base,LIVE_MAPPING,RAM_RW)) 返回 假;
+    // 分配下一级页表时位图会从 free 变为 owned，二者的并集不变。
+    循环(usize word=FIRST_PAGE/64;word<PAGE_LIMIT/64;word++){
+        如果(word%16==0) boot_progress(info);
+        u64 bits=free_bits[word]|owned_bits[word];
+        如果(bits==0) 继续;
+        循环(usize bit=0;bit<64;bit++){
+            如果((bits&(u64(1)<<bit))==0) 继续;
+            如果(!map_range((word*64+bit)*PAGE_BYTES,PAGE_BYTES,RAM_RW)) 返回 假;
+        }
+    }
+    返回 真;
+};
+
+声明 paging_init(info:BootInfo*)->bool {
+    u32 cpu[4];
+    不安全 {
+        硬件.CPUID(0x80000000,0,cpu);
+        如果(cpu[0]<0x80000001 || (硬件.读CR4()&0x1000)!=0) 返回 假;
+        硬件.CPUID(0x80000001,0,cpu);
+        如果((cpu[3]&0x100000)==0 || !build_tables(info)) 返回 假;
+        硬件.写MSR(0xc0000080,硬件.读MSR(0xc0000080)|0x800);
+        硬件.写CR0(硬件.读CR0()|0x10000);
+        硬件.写CR4(硬件.读CR4() & ~usize(0x80));
+        硬件.写CR3(kernel_cr3);
+        返回 硬件.读CR3()==kernel_cr3;
+    }
+};

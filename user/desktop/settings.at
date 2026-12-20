@@ -1,0 +1,271 @@
+// 设置头 12 字节，后面给用户学习词频保留 28 个槽。与声卡配置各自提交。
+C结构 Settings {
+    version:u8; clock:u8; wallpaper:u8; offline:u8;
+    english:u8; hide_tiles:u8; layout:u8; light:u8; tiles:u8[4];
+    learned:u32[28];
+};
+编译期断言(布局.大小(Settings)==124);
+Settings settings;
+u32 today_year=0,today_month=0,today_day=0,month_view=0;
+u32 confirm_power=0;
+声明 read_settings()->void {
+    如果(request(SYS_SETTINGS,usize(&settings),0)!=0 || settings.version!=1){
+        内存.清零(&settings,124);settings.version=1;
+    }
+    如果(settings.wallpaper>3) settings.wallpaper=0;
+    如果(settings.light>4) settings.light=0;
+};
+声明 write_settings()->void {
+    save_failed=request(SYS_SETTINGS,usize(&settings),1)!=0;
+    如果(save_failed) read_settings();
+};
+声明 days_in_month(year:u32,month:u32)->u32 {
+    如果(month==2){
+        如果(year%4==0 && (year%100!=0 || year%400==0)) 返回 29;
+        返回 28;
+    }
+    如果(month==4 || month==6 || month==9 || month==11) 返回 30;
+    返回 31;
+};
+声明 local_time()->u64 {
+    u64 packed=request(SYS_DATE,0,0);
+    如果(packed==CALL_ERROR) 返回 CALL_ERROR;
+    today_year=u32(packed>>32);today_month=u32((packed>>24)&255);today_day=u32((packed>>16)&255);
+    u64 minute=packed&65535;
+    如果(settings.clock==0) minute+=480;
+    如果(minute>=1440){
+        minute-=1440;today_day++;
+        如果(today_day>days_in_month(today_year,today_month)){
+            today_day=1;today_month++;
+            如果(today_month>12){today_month=1;today_year++;}
+        }
+    }
+    返回 minute;
+};
+声明 calendar_panel(w:A3矩形*,click:bool)->void {
+    如果(today_year==0) 返回;
+    如果(month_view==0) month_view=today_year*12+today_month-1;
+    u32 y=month_view/12,m=month_view%12+1;
+    i32 left=w->x+24,top=w->y+w->h-104;
+    如果(action(left,top,40,转换(u8*,"<"),10,click) && month_view>1900*12) month_view--;
+    如果(action(w->x+w->w-64,top,40,转换(u8*,">"),10,click) && month_view<2200*12) month_view++;
+    如果(action(w->x+w->w-110,w->y+14,90,local_label(转换(u8*,"今天"),转换(u8*,"Today")),40,click)) month_view=0;
+    如果(click){invalidate(CALENDAR);返回;}
+    decimal(w->x+w->w/2-6,top+4,y);
+    A3_字符(w->x+w->w/2,top+6,47);
+    decimal(w->x+w->w/2+36,top+4,m);
+    u32 days=(y-1)*365+(y-1)/4-(y-1)/100+(y-1)/400;
+    循环(u32 k=1;k<m;k++){days+=days_in_month(y,k);}
+    i32 step=(w->w-48)/7;
+    设 week:u8* = 转换(u8*,"一二三四五六日");
+    设 english_week:u8* = 转换(u8*,"MoTuWeThFrSaSu");
+    循环(i32 col=0;col<7;col++){
+        i32 x=left+step*col+step/2-10;
+        如果(settings.english==0) A3_宽字符(x,top-34,UTF8_三字节(week+col*3));
+        否则 {A3_字符(x,top-32,english_week[col*2]);A3_字符(x+10,top-32,english_week[col*2+1]);}
+    }
+    i32 pitch=limit((w->h-206)/6,18,78);
+    循环(u32 d=1;d<=days_in_month(y,m);d++){
+        i32 pos=i32(days%7+d-1),cx=left+(pos%7)*step+step/2;
+        i32 line=top-48-pitch/2-(pos/7)*pitch;
+        如果(line<w->y+56) 跳出;
+        如果(today_year==y && today_month==m && today_day==d){
+            A3矩形 today=[cx-19,line-4,38,32];
+            A3_边框(&today,10,2);
+        }
+        如果(d<10) decimal(cx+5,line,d);否则 decimal(cx+10,line,d);
+    }
+};
+
+声明 local_label(zh:u8*,en:u8*)->u8* {
+    如果(settings.english!=0) 返回 en;
+    返回 zh;
+};
+声明 open_tools()->void {confirm_power=0;launch(OPTIONS);};
+声明 next_resolution()->void {
+    i32 w=1280,h=800;
+    如果(canvas_w==1280){w=1600;h=900;}
+    又如果(canvas_w==1600){w=1920;h=1080;}
+    如果(request(SYS_RESOLUTION,usize(w),usize(h))!=0){confirm_power=7;redraw();返回;}
+    canvas_w=w;canvas_h=h;
+    pointer_x=limit(pointer_x,0,w-1);pointer_y=limit(pointer_y,0,h-1);
+    循环(u32 i=0;i<WINDOW_END;i++){
+        如果(i>=APP_COUNT && !apps[i].opened) 继续;
+        设 box:A3矩形* = &windows[i];
+        如果(snapped[i]!=0) box=&saved_rect[i];
+        box->w=lower(box->w,w);box->h=lower(box->h,h-BAR);
+        box->x=limit(box->x,0,w-box->w);box->y=limit(box->y,BAR,h-box->h);
+        如果(snapped[i]!=0) snap_rect(&windows[i],snapped[i]);
+    }
+    confirm_power=0;clip_r=0;clip_t=0;
+    load_preferences();refresh_catalog();layout();refresh_app(PC);redraw();
+};
+声明 option_key(key:u64)->void {
+    如果(key==97){flag_toggle(REDUCE_MOTION);返回;}
+    如果(key==113){flag_toggle(QUIET);返回;}
+    如果(key==112){flag_toggle(BIG_POINTER);返回;}
+    如果(key==54){next_resolution();返回;}
+    如果(key==55) settings.light=u8((settings.light+1)%5);
+    又如果(key==49) settings.clock^=1;
+    又如果(key==50) settings.wallpaper=u8((settings.wallpaper+1)%4);
+    又如果(key==51) settings.hide_tiles^=1;
+    又如果(key==52) settings.english^=1;
+    又如果(key==53) settings.offline^=1;
+    否则 返回;
+    write_settings();load_wall();apply_language();update_time();redraw();
+    如果(key==55 && !save_failed) notify(NOTICE_THEME);
+};
+声明 tool_key(key:u64)->void {
+    如果(active==WEB){browser_key(key);返回;}
+    如果(active==CALC){calculator_input(key);invalidate(CALC);返回;}
+    如果(key==8){hide_window(active,假);返回;}
+    如果(key==99) launch(CALC);
+    又如果(key==98) launch(WEB);
+    又如果(key==100) launch(CALENDAR);
+    又如果(key==115) capture_screen();
+    又如果(active==OPTIONS) option_key(key);
+    否则 {
+        如果(key==KEY_LEFT && month_view>1900*12) month_view--;
+        如果(key==KEY_RIGHT && month_view<2200*12) month_view++;
+        如果(key==KEY_HOME) month_view=0;
+    }
+    invalidate(active);
+};
+声明 option_line(w:A3矩形*,row:i32,zh:u8*,en:u8*,value:u8*,click:bool)->void {
+    i32 y=w->y+w->h-100-row*39;
+    如果(w->h<454) y=w->y+w->h-94-row*36;
+    如果(y<w->y+104) 返回;
+    i32 x=w->x+22;
+    如果(w->w>=594 && w->h>=454) x+=252;
+    如果(!click){
+        A3_标签(x,y+4,local_label(zh,en));
+        如果(row<6) A3_填充(x,y-3,w->x+w->w-x-156,1,88);
+    }
+    i32 width=0;
+    假如(value[width]!=0){width++;}
+    如果(width>0 && value[0]>=128) width=4;
+    如果(action(w->x+w->w-146,y,122,value,width*10,click)) option_key(u64(row+49));
+};
+声明 appearance(w:A3矩形*,click:bool)->void {
+    如果(w->w<594 || w->h<454) 返回;
+    i32 x=w->x+20,y=w->y+w->h-168;
+    如果(!click){
+        A3矩形 picture=[x,y,226,100];
+        A3_边框(&picture,10,1);
+        设 cache:u8* = 转换(u8*,BACKDROP_BASE);
+        循环(i32 row=0;row<86;row++){
+            i32 sy=row*canvas_h/86;
+            如果(y+7+row<clip_b || y+7+row>=clip_t) 继续;
+            循环(i32 col=0;col<212;col++){
+                u8 c=20;
+                如果(texture_id==0 || texture_id==3) c=cache[sy*canvas_w+col*canvas_w/212];
+                又如果(settings.wallpaper==2) c=ribbon[col*canvas_w/212];
+                A3_点(x+7+col,y+7+row,c);
+            }
+        }
+        如果(settings.wallpaper==1) wordmark(x+80,y+40);
+        A3_填充(x+81,y+13,64,6,0);
+    }
+    循环(u32 i=0;i<5;i++){
+        A3矩形 swatch=[x+i32(i)*46,y-52,42,42];
+        如果(click){
+            如果(A3_命中(&swatch,pointer_x,pointer_y)){
+                settings.light=u8(i);write_settings();
+                如果(!save_failed) notify(NOTICE_THEME);
+                redraw();返回;
+            }
+        } 否则 {
+            i32 edge=1;如果(i==settings.light) edge=2;
+            A3_边框(&swatch,8,edge);
+            u8 bg=u8(232+i),accent=u8(236+i);
+            如果(i==4){bg=92;accent=94;}
+            A3_填充(swatch.x+7,swatch.y+7,28,28,bg);
+            A3_填充(swatch.x+11,swatch.y+12,20,12,accent);
+        }
+    }
+    设 motion:u8* = local_label(转换(u8*,"动画开"),转换(u8*,"Motion on"));
+    如果(!motion_enabled()) motion=local_label(转换(u8*,"动画关"),转换(u8*,"Motion off"));
+    设 quiet:u8* = local_label(转换(u8*,"勿扰关闭"),转换(u8*,"DND off"));
+    如果((settings.layout&QUIET)!=0) quiet=local_label(转换(u8*,"勿扰开启"),转换(u8*,"DND on"));
+    如果(action(x,y-104,108,motion,60,click)) flag_toggle(REDUCE_MOTION);
+    如果(action(x+116,y-104,110,quiet,80,click)) flag_toggle(QUIET);
+    如果(action(x,y-150,226,local_label(转换(u8*,"任务视图"),转换(u8*,"Task view")),80,click)) show_panel(TASK_VIEW_PANEL);
+    如果(w->h>=474){
+        设 cursor:u8* = local_label(转换(u8*,"指针：标准"),转换(u8*,"Pointer: standard"));
+        如果((settings.layout&BIG_POINTER)!=0) cursor=local_label(转换(u8*,"指针：大"),转换(u8*,"Pointer: large"));
+        i32 label_w=100;如果((settings.layout&BIG_POINTER)!=0) label_w=80;
+        如果(action(x,y-196,226,cursor,label_w,click)) flag_toggle(BIG_POINTER);
+    }
+};
+声明 tool_panel(id:u32,w:A3矩形*,click:bool)->void {
+    i32 x=w->x+18,y=w->y+14,right=w->x+w->w-18;
+    如果(action(x,y,76,local_label(转换(u8*,"返回"),转换(u8*,"Back")),40,click)){
+        hide_window(id,假);返回;
+    }
+    如果(id==CALENDAR){calendar_panel(w,click);返回;}
+    如果(id==WEB){browser_panel(w,click);返回;}
+    如果(id==CALC){calculator_panel(w,click);返回;}
+    appearance(w,click);
+    如果(action(x+84,y,72,local_label(转换(u8*,"日历"),转换(u8*,"Date")),40,click)){tool_key(100);返回;}
+    如果(action(x+164,y,82,local_label(转换(u8*,"计算器"),转换(u8*,"Calc")),60,click)){tool_key(99);返回;}
+    如果(w->w>368 && action(x+254,y,72,local_label(转换(u8*,"截图"),转换(u8*,"Shot")),40,click)){
+        tool_key(115);返回;
+    }
+    如果(w->w>436 && action(right-100,y,100,local_label(转换(u8*,"声音"),转换(u8*,"Sound")),50,click)){
+        tray=真;redraw();返回;
+    }
+    设 theme:u8* = 转换(u8*,"Dark");如果(settings.light==1) theme=转换(u8*,"Light");
+    如果(settings.light==2) theme=转换(u8*,"Iris");
+    如果(settings.light==3) theme=转换(u8*,"Mint");
+    如果(settings.light==4) theme=转换(u8*,"Contrast");
+    option_line(w,6,转换(u8*,"主题"),转换(u8*,"Theme"),theme,click);
+    设 time:u8* = 转换(u8*,"UTC+8");
+    如果(settings.clock!=0) time=转换(u8*,"UTC");
+    option_line(w,0,转换(u8*,"时区"),转换(u8*,"Time zone"),time,click);
+    设 bg:u8* = 转换(u8*,"Silk");如果(settings.wallpaper==1) bg=转换(u8*,"AOS");
+    如果(settings.wallpaper==2) bg=转换(u8*,"Aurora");
+    如果(settings.wallpaper==3) bg=转换(u8*,"Summit");
+    option_line(w,1,转换(u8*,"壁纸"),转换(u8*,"Wallpaper"),bg,click);
+    设 tiles:u8* = 转换(u8*,"On");如果(settings.hide_tiles!=0) tiles=转换(u8*,"Off");
+    option_line(w,2,转换(u8*,"桌面图标"),转换(u8*,"Shortcuts"),tiles,click);
+    设 lang:u8* = 转换(u8*,"中文");如果(settings.english!=0) lang=转换(u8*,"English");
+    option_line(w,3,转换(u8*,"界面语言"),转换(u8*,"Language"),lang,click);
+    设 network:u8* = 转换(u8*,"On");如果(settings.offline!=0) network=转换(u8*,"Off");
+    option_line(w,4,转换(u8*,"允许联网"),转换(u8*,"Networking"),network,click);
+    设 mode:u8* = 转换(u8*,"1280x800");
+    如果(canvas_w==1600) mode=转换(u8*,"1600x900");
+    又如果(canvas_w==1920) mode=转换(u8*,"1920x1080");
+    又如果(canvas_w!=1280) mode=转换(u8*,"GOP");
+    如果(confirm_power!=6) option_line(w,5,转换(u8*,"分辨率"),转换(u8*,"Resolution"),mode,click);
+    如果(w->h>=392){
+        如果(action(x,y+54,86,local_label(转换(u8*,"锁屏"),转换(u8*,"Lock")),40,click)){
+            如果(request(SYS_ACCOUNT,1,0)!=0) confirm_power=3;
+            invalidate(OPTIONS);返回;
+        }
+        如果(action(x+94,y+54,94,local_label(转换(u8*,"重启"),转换(u8*,"Restart")),60,click)){
+            如果(confirm_power==2) request(SYS_POWER,2,0);
+            confirm_power=2;invalidate(OPTIONS);返回;
+        }
+        如果(action(x+196,y+54,94,local_label(转换(u8*,"关机"),转换(u8*,"Power off")),80,click)){
+            如果(confirm_power==1) request(SYS_POWER,1,0);
+            confirm_power=1;invalidate(OPTIONS);返回;
+        }
+        如果(w->w>=424 && (confirm_power==0 || confirm_power==6) &&
+           action(x+298,y+54,96,local_label(转换(u8*,"注销"),转换(u8*,"Sign out")),40,click)){
+            如果(confirm_power==6){
+                如果(request(SYS_ACCOUNT,2,0)!=0) confirm_power=3;
+            } 否则 confirm_power=6;
+            invalidate(OPTIONS);返回;
+        }
+        如果(!click && confirm_power!=0){
+            设 msg:u8* = local_label(转换(u8*,"再点一次确认"),转换(u8*,"Click again"));
+            如果(confirm_power==3) msg=local_label(转换(u8*,"未设账户"),转换(u8*,"No account"));
+            如果(confirm_power==4) msg=snapshot.name;
+            如果(confirm_power==5) msg=local_label(转换(u8*,"无法保存"),转换(u8*,"Save failed"));
+            如果(confirm_power==7) msg=local_label(转换(u8*,"不可切换"),转换(u8*,"Fixed mode"));
+            如果(confirm_power==6) A3_标签(x,y+96,local_label(转换(u8*,"再次点击注销，关闭所有应用"),转换(u8*,"Click Sign out again to close all apps")));
+            又如果(w->w>=492) A3_标签(x+306,y+58,msg);
+            否则 A3_标签(x,y+96,msg);
+        }
+    }
+};

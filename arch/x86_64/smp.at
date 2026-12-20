@@ -1,0 +1,114 @@
+// AP 1 执行合成或一个动态用户时间片。系统调用和资源生命周期由 BSP 串行处理。
+对齐(4096) u8 ap_stack[16384];
+对齐(16) u64 ap_gdt[7];
+对齐(16) u8 ap_tss[104];
+Trap ap_return;
+Process* ap_task=空;
+u64 ap_since=0;
+u32 ap_runs=0;
+易失 u32 ap_ready=0,ap_work=0,ap_frames=0;
+u32 split_y=0;
+Framebuffer* ap_fb=空;
+bool dual=假;
+
+不返回 声明 ap_main()->void {
+    内存.复制(ap_gdt,kernel_gdt,40);
+    load_cpu_tables(ap_gdt,ap_tss,1);
+    apic_write(0x80,0);apic_write(0xf0,0x1ff);
+    apic_write(0x320,0x10000);apic_write(0x350,0x10000);apic_write(0x360,0x10000);
+    ap_ready=内存.易失读32(转换(p,LAPIC_BASE+0x20))>>24;
+    假如(真){
+        如果(ap_work==0){不安全 {汇编("sti\nhlt\ncli");}继续;}
+        内存.屏障();
+        如果(ap_work==2){
+            不安全 {汇编("int 0x81");}
+        } 否则 {
+            blit_rows(ap_fb,&tasks[WINDOW_PID-1],split_y,submitted.y+submitted.height);
+            ap_frames++;
+        }
+        内存.屏障();
+        ap_work=0;
+    }
+};
+声明 send_ipi(command:u32)->void {
+    apic_write(0x310,0x01000000);
+    apic_write(0x300,command);
+};
+声明 dispatch_ap(task:Process*)->void {
+    ap_task=task;
+    ap_since=system_ticks;
+    task->slices++;
+    内存.屏障();ap_work=2;内存.屏障();
+    send_ipi(0x40f1);
+};
+声明 ap_trap(frame:Trap*,user:bool)->bool {
+    如果(!user && frame->vector==RUN_VECTOR && ap_task!=空){
+        内存.复制(&ap_return,frame,布局.大小(Trap));
+        内存.写64(ap_tss+4,usize(&task_stacks[ap_task->pid-1][0])+KSTACK_SIZE);
+        内存.复制(frame,&ap_task->context,布局.大小(Trap));
+        不安全 {硬件.写CR3(ap_task->root);}
+        返回 真;
+    }
+    如果(frame->vector==242){
+        apic_write(0xb0,0);
+        如果(!user) 返回 真;
+    } 又如果(!user || (frame->vector>=32 && frame->vector!=CALL_VECTOR) ||
+       frame->vector==2 || frame->vector==8 || frame->vector==18) 返回 假;
+    // 让硬件在该进程的内核栈上创建普通系统调用帧。同步故障由 BSP 复现并回收。
+    如果(frame->vector==CALL_VECTOR) frame->ip-=2;
+    如果(frame->vector==242) ap_task->preemptions++;
+    内存.复制(&ap_task->context,frame,布局.大小(Trap));
+    不安全 {硬件.写CR3(kernel_cr3);}
+    内存.复制(frame,&ap_return,布局.大小(Trap));
+    返回 真;
+};
+声明 collect_ap(force:bool)->void {
+    如果(ap_task==空) 返回;
+    如果(ap_work==2){
+        // BSP 把时间片交出去时可能正好临近下一次 PIT。至少保留一个完整 tick。
+        如果(!force && system_ticks-ap_since<2) 返回;
+        u64 begin=clock_ticks();
+        u64 retry=begin;
+        假如(ap_work==2){
+            u64 now=clock_ticks();
+            如果(now>=retry){
+                send_ipi(0x40f2);retry=now+2000000;
+            }
+            如果(now-begin>4000000000){
+                serial_print(转换(u8*,"AOS:KERNEL_FAILED:AP_TASK\r\n"));halt_cpu();
+            }
+            不安全 {硬件.暂停();}
+        }
+    }
+    内存.屏障();
+    ap_task->resume_bsp=真;
+    如果(ap_runs<32) serial_value(转换(u8*,"SMP:USER="),ap_task->pid);
+    ap_runs++;
+    ap_task=空;
+};
+声明 smp_init(info:BootInfo*)->void {
+    如果(info->fb.base==0 || info->ap_page!=0x8000 || kernel_cr3>0xffffffff) 返回;
+    u32 cpu[4];
+    不安全 {硬件.CPUID(1,0,cpu);}
+    如果((cpu[1]>>24)!=0 || ((cpu[1]>>16)&255)<2) 返回;
+    设 page:u8* = 转换(u8*,info->ap_page);
+    内存.清零(page,PAGE_BYTES);
+    内存.复制(page,ap_code,AP_BYTES);
+    内存.写64(page+0xfe0,kernel_cr3);
+    内存.写64(page+0xfe8,usize(ap_stack)+16384);
+    内存.写64(page+0xff0,usize(&ap_main));
+    设 slot:u64* = page_slot(info->ap_page,假);
+    *slot=info->ap_page|1;
+    不安全 {硬件.写CR3(kernel_cr3);}
+    ap_fb=&info->fb;
+    send_ipi(0xc500);
+    u64 t=clock_ticks();
+    假如(clock_ticks()-t<info->ticks_per_ms*11){不安全 {硬件.暂停();}}
+    循环(usize k=0;k<2 && ap_ready==0;k++){
+        send_ipi(0x4608);
+        t=clock_ticks();
+        假如(ap_ready==0 && clock_ticks()-t<info->ticks_per_ms*50){不安全 {硬件.暂停();}}
+    }
+    dual=ap_ready==1;
+    serial_value(转换(u8*,"SMP:AP="),ap_ready);
+};

@@ -1,0 +1,54 @@
+// 自举编译器用的受限 I/O：读指定源码、填充独立模板、发布同名新程序。
+// 实际语法解析、生成机器指令、符号表和重定位由来宾中的 .at 程序负责。
+TextFile build_source;
+u8 build_image[131072];
+i32 build_words[65536];
+usize build_length=0,build_size=0,build_base=0,build_used=0;
+bool build_opened=假;
+不返回 声明 build_abort(reason:i64)->void {
+    print_text(转换(u8*,"Builder error "));print_int(reason);print_text(转换(u8*,"\n"));
+    terminate(1);
+};
+声明 build_open()->void {
+    如果(build_opened) 返回;
+    如果(request(SYS_PUBLISH,0,0)!=1 || request(SYS_ARGUMENT,usize(build_source.name),0)!=0) build_abort(1);
+    build_length=request(SYS_READ,usize(&build_source),0);
+    build_size=request(SYS_PUBLISH,usize(build_image),0);
+    如果(build_length>TEXT_BYTES || build_size>MAX_FILE_BYTES) build_abort(2);
+    假如(build_base+65536<=build_size && (内存.读64(build_image+build_base)!=0x3159444f42534f41 ||
+         内存.读64(build_image+build_base+8)!=0xcccccccccccccccc)){
+        build_base++;
+    }
+    如果(build_base+65536>build_size) build_abort(3);
+    build_opened=真;
+};
+声明 build_input(index:i64)->i64 {
+    build_open();
+    如果(index<0 || usize(index)>=build_length) 返回 0;
+    返回 build_source.text[index];
+};
+声明 build_emit(byte:i64)->i64 {
+    build_open();
+    如果(build_used>=65536) build_abort(4);
+    build_image[build_base+build_used]=u8(byte);
+    build_used++;返回 i64(build_used-1);
+};
+声明 build_patch(offset:i64,value:i64)->i64 {
+    如果(offset<0 || u64(offset)>65532 || u64(offset)+4>build_used) build_abort(5);
+    内存.写32(build_image+build_base+usize(offset),u32(value));返回 value;
+};
+声明 build_load(index:i64)->i64 {
+    如果(index<0 || index>=65536) build_abort(6);
+    返回 build_words[index];
+};
+声明 build_store(index:i64,value:i64)->i64 {
+    如果(index<0 || index>=65536) build_abort(7);
+    build_words[index]=i32(value);返回 value;
+};
+声明 build_finish(status:i64)->i64 {
+    如果(status!=0) build_abort(status);
+    如果(!build_opened || build_used==0 || request(SYS_PUBLISH,usize(build_image),build_size)!=build_size)
+        build_abort(8);
+    print_text(转换(u8*,"Linked "));print_int(i64(build_used));print_text(转换(u8*," bytes\n"));
+    返回 0;
+};

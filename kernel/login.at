@@ -1,0 +1,155 @@
+// 离线配置 1..4 个账户。登录和锁屏均在内核视图处理，输入不进入终端或桌面。
+// 每项 88 字节：ASCII 名、16 字节随机盐、PBKDF2-HMAC-SHA256、迭代次数、保留。
+C结构 Account { name:u8[24]; salt:u8[16]; digest:u8[32]; rounds:u32; reserved:u8[12]; };
+编译期断言(布局.大小(Account)==88);
+bool lock_requested=假;
+bool logout_requested=假;
+u32 account_count=0;
+
+// 仅在内核主循环、所有用户进程都已交还 CPU 时执行。保留 CLOCK/PULSE 和系统时钟。
+声明 end_session()->bool {
+    不安全 {硬件.关中断();}
+    scheduling=假;
+    collect_ap(真);
+    key_out=key_in;shift_keys=0;ctrl_keys=0;extended_key=假;caps_lock=假;
+    不安全 {硬件.开中断();}
+    循环(usize i=ASHELL_PID-1;i<TASK_COUNT;i++){
+        设 task:Process* = &tasks[i];
+        如果(task->owner==0 && !release_task(task)) 返回 假;
+    }
+    内存.清零(&tasks[ASHELL_PID-1],(TASK_COUNT-ASHELL_PID+1)*布局.大小(Process));
+    内存.清零(&console_lines[0][0],布局.大小(u16[64][121]));
+    内存.清零(&browser_job,布局.大小(BrowserPage));
+    内存.清零(&submitted,布局.大小(FrameUpdate));
+    pen_x=0;pen_y=0;caret_row=0;caret_col=0;console_dirty=假;line_pending=假;browser_pending=假;refresh_at=0;
+    user_id=0;logout_requested=假;
+    如果(pcm!=0){不安全 {硬件.写端口8(u16(pcm+27),0);}}
+    如果(recording) record_stop(空);
+    serial_print(转换(u8*,"LOGIN:END\r\n"));
+    返回 真;
+};
+声明 begin_session()->bool {
+    如果(!start_task(&tasks[ASHELL_PID-1],ASHELL_PID) ||
+       !start_task(&tasks[WINDOW_PID-1],WINDOW_PID)) 返回 假;
+    u64 begin=system_ticks;
+    scheduling=真;
+    假如(tasks[ASHELL_PID-1].state!=WAIT_KEY || tasks[WINDOW_PID-1].state!=WAIT_FRAME){
+        如果(users_failed || system_ticks-begin>220) 返回 假;
+        不安全 {硬件.停机();}
+    }
+    serial_print(转换(u8*,"LOGIN:BEGIN\r\n"));
+    返回 真;
+};
+
+声明 accounts_init()->bool {
+    设 list:Account* = 转换(Account*,documents.accounts);
+    循环(u32 i=0;i<4;i++){
+        设 a:Account* = &list[i];
+        如果(a->name[0]==0){
+            循环(usize k=0;k<88;k++){如果(转换(u8*,a)[k]!=0) 返回 假;}
+            继续;
+        }
+        如果(i!=account_count || !program_name(a->name) || a->rounds<10000 || a->rounds>1000000) 返回 假;
+        循环(u32 j=0;j<i;j++){如果(program_equal(a->name,list[j].name)) 返回 假;}
+        account_count++;
+    }
+    如果(account_count!=0) user_id=0;
+    返回 真;
+};
+
+// 只需处理 HMAC 的 64 字节前缀及一个短尾块。字序和长度均遵守 SHA-256。
+有 u32 sha_initial[8]=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                       0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+有 u32 sha_round[64]=[
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+声明 ror32(v:u32,n:u32)->u32 {返回 (v>>n)|(v<<(32-n));};
+声明 big_word(p0:u8*)->u32 {
+    返回 (u32(p0[0])<<24)|(u32(p0[1])<<16)|(u32(p0[2])<<8)|p0[3];
+};
+声明 sha_block(state:u32*,w:u32*,out:u32*)->void {
+    u32 a=state[0],b=state[1],c=state[2],d=state[3];
+    u32 e=state[4],f=state[5],g=state[6],h=state[7];
+    循环(u32 i=0;i<64;i++){
+        如果(i>=16){
+            u32 x=w[i-15],y=w[i-2];
+            w[i]=w[i-16]+(ror32(x,7)^ror32(x,18)^(x>>3))+w[i-7]+(ror32(y,17)^ror32(y,19)^(y>>10));
+        }
+        u32 s=h+(ror32(e,6)^ror32(e,11)^ror32(e,25))+((e&f)^((~e)&g))+sha_round[i]+w[i];
+        u32 t=(ror32(a,2)^ror32(a,13)^ror32(a,22))+((a&b)^(a&c)^(b&c));
+        h=g;g=f;f=e;e=d+s;d=c;c=b;b=a;a=s+t;
+    }
+    out[0]=state[0]+a;out[1]=state[1]+b;out[2]=state[2]+c;out[3]=state[3]+d;
+    out[4]=state[4]+e;out[5]=state[5]+f;out[6]=state[6]+g;out[7]=state[7]+h;
+};
+声明 verify_login(a:Account*,pass:u8*)->bool {
+    u32 inner[8],outer[8],w[64],result[8];
+    循环(u32 i=0;i<16;i++){w[i]=big_word(pass+4*i)^0x36363636;}
+    sha_block(转换(u32*,sha_initial),w,inner);
+    循环(i=0;i<16;i++){w[i]^=0x6a6a6a6a;}
+    sha_block(转换(u32*,sha_initial),w,outer);
+    内存.清零(w,64);
+    循环(i=0;i<4;i++){w[i]=big_word(a->salt+4*i);}
+    w[4]=1;w[5]=0x80000000;w[15]=672;
+    循环(i=0;i<a->rounds;i++){
+        sha_block(inner,w,w);w[8]=0x80000000;w[15]=768;
+        sha_block(outer,w,w);
+        循环(u32 j=0;j<8;j++){result[j]^=w[j];}
+    }
+    u32 diff=0;
+    循环(i=0;i<8;i++){diff|=result[i]^big_word(a->digest+4*i);}
+    内存.清零(inner,32);内存.清零(outer,32);内存.清零(result,32);内存.清零(w,256);
+    返回 diff==0;
+};
+
+声明 login_screen(fb:Framebuffer*)->void {
+    lock_requested=假;
+    如果(account_count==0) 返回;
+    设 users:Account* = 转换(Account*,documents.accounts);
+    u32 index=0,n=0;
+    如果(user_id!=0) index=user_id-1;
+    u8 pass[64],mask[65];
+    u32 x=fb->width/2-100,y=fb->height/2;
+    bool denied=假,paint=真;
+    serial_print(转换(u8*,"LOGIN:LOCKED\r\n"));
+    假如(真){
+        如果(paint){
+            clear_display(fb);
+            small_logo(fb,x,y-94);
+            draw_text(fb,users[index].name,x,y-42);
+            draw_text(fb,mask,x,y);
+            如果(denied) draw_text(fb,转换(u8*,"Access denied"),x,y+42);
+            又如果(user_id==0 && account_count>1) draw_text(fb,转换(u8*,"Tab: switch user"),x,y+42);
+            否则 draw_text(fb,转换(u8*,"Enter: unlock"),x,y+42);
+            paint=假;
+        }
+        u64 key=wait_input(system_ticks/100,samples,假,假);
+        如果(key==0) 继续;
+        如果(key==9 && user_id==0){
+            index=(index+1)%account_count;
+            n=0;内存.清零(pass,64);mask[0]=0;denied=假;paint=真;
+        } 又如果(key==10){
+            bool ok=verify_login(&users[index],pass);
+            内存.清零(pass,64);mask[0]=0;n=0;
+            如果(ok){
+                user_id=index+1;
+                serial_value(转换(u8*,"LOGIN:UID="),user_id);
+                clear_display(fb);返回;
+            }
+            denied=真;paint=真;
+            serial_print(转换(u8*,"LOGIN:DENIED\r\n"));
+            u64 resume=system_ticks+100;
+            假如(system_ticks<resume){不安全 {硬件.停机();}}
+        } 又如果(key==8 && n!=0){
+            n--;pass[n]=0;mask[n]=0;paint=真;
+        } 又如果(key>=32 && key<=126 && n<64){
+            pass[n]=u8(key);mask[n]=42;n++;mask[n]=0;paint=真;denied=假;
+        }
+    }
+};

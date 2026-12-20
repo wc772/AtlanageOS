@@ -1,0 +1,328 @@
+预处理.有 USER_GUARD USER_BASE+0x3f7000
+预处理.有 USER_TOP USER_BASE+0x400000
+预处理.有 KSTACK_SIZE 16384
+编译期断言(USER_BASE==0x8000000000);
+
+C结构 Process {
+    context:Trap;
+    pid:usize;
+    image:u8*;
+    state:u32;
+    root:usize;
+    leaf:usize;
+    high_leaf:usize;
+    pages:usize;
+    wait_for:usize;
+    until:u64;
+    sender:usize;
+    message:u64;
+    received:u64;
+    slices:u64;
+    preemptions:u64;
+    status:u64;
+    parent:usize;
+    owner:usize;
+    stack_index:usize;
+    builder:bool;
+    resume_bsp:bool;
+    action:u64;
+    panel:AppPanel;
+    argument:u8[64];
+    app_name:u8[64];
+};
+Process tasks[12];
+对齐(4096) u8 task_stacks[12][16384];
+编译期断言(布局.大小(u8[12][16384])==TASK_COUNT*KSTACK_SIZE);
+
+// 每个用户窗口跨两张独立的末级页表
+声明 user_leaf(task:Process*,index:usize)->u64* {
+    如果(index<512) 返回 转换(u64*,task->leaf)+index;
+    返回 转换(u64*,task->high_leaf)+(index-512);
+};
+编译期断言(BACKDROP_BASE==USER_BASE+3*0x200000 && CANVAS_W*CANVAS_H<=0x200000);
+声明 backdrop_pages(directory:u64*,task:Process*)->bool {
+    usize base=page_alloc();
+    如果(base==0) 返回 假;
+    directory[3]=base|7;
+    设 pages:u64* = 转换(u64*,base);
+    task->pages++;
+    循环(usize i=0;i*PAGE_BYTES<CANVAS_W*CANVAS_H;i++){
+        usize page=page_alloc();
+        如果(page==0) 返回 假;
+        pages[i]=page|RAM_RW|5;
+        task->pages++;
+    }
+    返回 真;
+};
+声明 user_space(task:Process*,window:bool)->bool {
+    task->root=page_alloc();
+    如果(task->root==0) 返回 假;
+    设 root:u64* = 转换(u64*,task->root);
+    如果(转换(u64*,kernel_cr3)[1]!=0) 返回 假;
+    内存.复制(root,转换(p,kernel_cr3),PAGE_BYTES);
+    设 table:u64* = root;
+    task->pages=5;
+    循环(u32 i=0;i<3;i++){
+        usize child=page_alloc();
+        如果(child==0) 返回 假;
+        u32 index=0;
+        如果(i==0) index=1;
+        table[index]=child|7;
+        如果(i==2){
+            task->high_leaf=page_alloc();
+            如果(task->high_leaf==0) 返回 假;
+            table[1]=task->high_leaf|7;
+            如果(window && !backdrop_pages(table,task)) 返回 假;
+        }
+        table=转换(u64*,child);
+    }
+    task->leaf=usize(table);
+    返回 真;
+};
+
+// 仅递归回收当前任务的私有分支，不遍历共享的内核映射。
+声明 release_tree(addr:usize,depth:u32)->bool {
+    设 entries:u64* = 转换(u64*,addr);
+    循环(usize i=0;i<512;i++){
+        如果((entries[i]&1)==0) 继续;
+        usize child=entries[i]&PTE_ADDR;
+        如果(depth==0){
+            如果(!page_free(child)) 返回 假;
+        } 又如果(!release_tree(child,depth-1)) 返回 假;
+    }
+    返回 page_free(addr);
+};
+
+声明 release_space(task:Process*)->bool {
+    如果(task->root==0) 返回 真;
+    不安全 {如果(硬件.读CR3()==task->root) 返回 假;}
+    usize branch=转换(u64*,task->root)[1]&PTE_ADDR;
+    如果(branch!=0 && !release_tree(branch,2)) 返回 假;
+    如果(!page_free(task->root)) 返回 假;
+    task->root=0;
+    task->leaf=0;
+    task->high_leaf=0;
+    task->pages=0;
+    返回 真;
+};
+
+声明 user_region(task:Process*,offset:usize,length:usize,data:p,bytes:usize,flags:u32)->bool {
+    如果(offset%PAGE_BYTES!=0 || offset<PAGE_BYTES || offset>=0x3f7000 ||
+       length>0x3f7000-offset || bytes>length || (flags&0xa0000000)==0xa0000000) 返回 假;
+    usize mode=PTE_NX;
+    如果((flags&0x20000000)!=0) mode=0;
+    如果((flags&0x80000000)!=0) mode=RAM_RW;
+    循环(usize pos=0;pos<length;pos+=PAGE_BYTES){
+        usize index=(offset+pos)/PAGE_BYTES;
+        设 pte:u64* = user_leaf(task,index);
+        如果(*pte!=0) 返回 假;
+        usize addr=page_alloc();
+        如果(addr==0) 返回 假;
+        如果(pos<bytes){
+            usize take=bytes-pos;
+            如果(take>PAGE_BYTES) take=PAGE_BYTES;
+            内存.复制(转换(p,addr),转换(u8*,data)+pos,take);
+        }
+        *pte=addr|mode|5;
+        task->pages++;
+    }
+    返回 真;
+};
+
+// 程序盘按文件名查找。只在启动时复用缓冲，进程使用自己的物理页。
+u8 image_buffer[524288];
+编译期断言(PROGRAM_STRIDE*SECTOR_BYTES==524288);
+声明 read_program(name:u8*)->usize {
+    usize slot=find_file(&programs,name);
+    如果(slot==PROGRAM_SLOTS) 返回 0;
+    usize bytes=programs.files[slot].bytes;
+    循环(usize pos=0;pos<bytes;pos+=SECTOR_BYTES){
+        如果(!block_io(&program_disk,BLK_READ,1+slot*PROGRAM_STRIDE+pos/SECTOR_BYTES,
+                     image_buffer+pos)) 返回 0;
+    }
+    返回 bytes;
+};
+声明 load_program(task:Process*,name:u8*)->bool {
+    usize bytes=read_program(name);
+    返回 bytes!=0 && map_program(task,bytes);
+};
+
+声明 map_program(task:Process*,bytes:usize)->bool {
+    设 pe:PeHeader* = pe_header(image_buffer,bytes);
+    如果(pe==空 || pe->preferred!=USER_BASE || pe->image_bytes>0x3c0000) 返回 假;
+    设 sections:Section* = 转换(Section*,pe+1);
+    循环(usize i=0;i<pe->section_count;i++){
+        设 s:Section* = &sections[i];
+        如果((s->flags&0x02000000)!=0) 继续;
+        usize n=s->raw_bytes;
+        如果(n>s->size) n=s->size;
+        设 src:u8* = image_buffer;
+        如果(n!=0) src+=s->raw;
+        如果(!user_region(task,s->rva,s->size,src,n,s->flags)) 返回 假;
+    }
+    task->context.ip=USER_BASE+pe->entry;
+    返回 真;
+};
+
+声明 start_task(task:Process*,pid:usize)->bool {
+    如果(!user_space(task,pid==WINDOW_PID)) 返回 假;
+    task->pid=pid;
+    设 name:u8* = 转换(u8*,"check.user");
+    如果(pid==CLOCK_PID) name=转换(u8*,"clock.user");
+    如果(pid==PULSE_PID) name=转换(u8*,"pulse.user");
+    如果(pid==ASHELL_PID) name=转换(u8*,"ashell.user");
+    如果(pid==WINDOW_PID) name=转换(u8*,"windows.user");
+    task->image=name;
+    如果(!load_program(task,name)){
+        serial_value(转换(u8*,"AOS:BAD_PROGRAM="),pid);
+        返回 假;
+    }
+    返回 prepare_user(task);
+};
+
+声明 prepare_user(task:Process*)->bool {
+    usize entry=task->context.ip;
+    如果(entry<USER_BASE || entry>=USER_GUARD ||
+       (*user_leaf(task,(entry-USER_BASE)/PAGE_BYTES)&(PTE_NX|7))!=5) 返回 假;
+    循环(usize index=1016;index<1024;index++){
+        usize addr=page_alloc();
+        如果(addr==0) 返回 假;
+        设 pte:u64* = user_leaf(task,index);
+        *pte=addr|RAM_RW|5;
+        task->pages++;
+    }
+    task->context.cs=USER_CS;
+    task->context.ss=USER_SS;
+    task->context.flags=0x202;
+    task->context.sp=USER_TOP-40;
+    task->state=READY;
+    返回 真;
+};
+
+声明 process_init()->bool {
+    循环(usize i=0;i<SERVICE_COUNT;i++){
+        如果(!start_task(&tasks[i],i+1)){
+            循环(usize n=0;n<=i;n++){release_space(&tasks[n]);}
+            返回 假;
+        }
+        serial_value(转换(u8*,"AOS:USER_ROOT="),tasks[i].root);
+    }
+    返回 真;
+};
+
+声明 launch_process(spec:FileOperation*,mode:usize)->u64 {
+    如果(!valid_name(spec->src) || path_length(spec->dst)>=NAME_BYTES) 返回 BAD_NAME;
+    如果(mode>=2 && !equal_path(spec->src,转换(u8*,"atvm.user"))){
+        usize compiler=lookup(&documents,spec->src);
+        如果(mode!=2 || running->pid!=ASHELL_PID || compiler==FS_SLOTS ||
+           documents.files[compiler].owner!=user_id || (documents.files[compiler].flags&PRIVATE_FILE)==0 ||
+           !valid_name(spec->dst)) 返回 ACCESS_DENIED;
+    }
+    usize i=SERVICE_COUNT;
+    假如(i<TASK_COUNT && (tasks[i].root!=0 || tasks[i].owner!=0)){i++;}
+    如果(i==TASK_COUNT) 返回 LIMIT_EXCEEDED;
+    设 child:Process* = &tasks[i];
+    内存.清零(child,布局.大小(Process));
+    child->pid=i+1;
+    如果(mode==0 || mode==2) child->parent=running->pid;
+    child->builder=mode>=2;
+    内存.复制(child->app_name,spec->src,NAME_BYTES);
+    内存.复制(child->argument,spec->dst,NAME_BYTES);
+    child->image=child->app_name;
+    bool ok=假;
+    如果(user_space(child,假)){
+        如果(equal_path(spec->src,转换(u8*,"atvm.user")) ||
+           equal_path(spec->src,转换(u8*,"sample.user"))){
+            ok=load_program(child,child->image);
+        } 否则 {
+            usize size=fetch(spec->src,MAX_FILE_BYTES);
+            如果(size>=512 && size<=MAX_FILE_BYTES){
+                内存.复制(image_buffer,transfer,size);
+                ok=map_program(child,size);
+            }
+        }
+    }
+    如果(!ok || !prepare_user(child)){
+        如果(!release_space(child)) users_failed=真;
+        内存.清零(child,布局.大小(Process));
+        返回 CALL_ERROR;
+    }
+    serial_value(转换(u8*,"AOS:SPAWN="),i+1);
+    返回 i+1;
+};
+
+声明 publish_app(addr:usize,len:usize)->u64 {
+    如果(!running->builder) 返回 CALL_ERROR;
+    如果(addr==0 && len==0) 返回 1;
+    如果(len==0 && user_buffer(addr,MAX_FILE_BYTES,真)){
+        usize bytes=read_program(转换(u8*,"atbase.user"));
+        如果(bytes==0 || bytes>MAX_FILE_BYTES) 返回 CALL_ERROR;
+        内存.复制(转换(p,addr),image_buffer,bytes);
+        返回 bytes;
+    }
+    如果(len>MAX_FILE_BYTES || !user_buffer(addr,len,假)) 返回 CALL_ERROR;
+    设 src:u8* = 转换(u8*,addr);
+    设 pe:PeHeader* = pe_header(src,len);
+    如果(pe==空 || pe->preferred!=USER_BASE) 返回 CALL_ERROR;
+    usize n=path_length(running->argument);
+    如果(n<=3 || n+2>=NAME_BYTES || !equal_path(running->argument+n-3,转换(u8*,".at"))) 返回 BAD_NAME;
+    u8 name[64];
+    内存.复制(name,running->argument,n-3);
+    内存.复制(name+n-3,转换(u8*,".user"),6);
+    如果(equal_path(name,转换(u8*,"atvm.user")) || equal_path(name,转换(u8*,"sample.user"))) 返回 BAD_NAME;
+    返回 store(name,src,len,真,PRIVATE_FILE);
+};
+
+// 仅动态应用可创建共享地址空间的工作线程。每个槽有四页栈和一页下界保护。
+声明 drop_thread(t:Process*)->bool {
+    循环(usize j=0;j<t->pages;j++){
+        设 pte:u64* = user_leaf(t,t->stack_index+j);
+        如果(!page_free(*pte&PTE_ADDR)) 返回 假;
+        *pte=0;
+    }
+    t->root=0;t->leaf=0;t->high_leaf=0;t->pages=0;
+    返回 真;
+};
+声明 release_task(t:Process*)->bool {
+    如果(ap_task!=空 && ap_task->root==t->root) collect_ap(真);
+    如果(t->panel.token!=0){t->panel.token=0;panel_epoch++;}
+    如果(t->owner!=0){
+        如果(!drop_thread(t)) 返回 假;
+        设 main:Process* = &tasks[t->owner-1];
+        如果(main->state==WAIT_JOIN && main->wait_for==t->pid){
+            main->context.rax=t->status;main->state=READY;
+            t->owner=0;
+        }
+        返回 真;
+    }
+    循环(usize i=SERVICE_COUNT;i<TASK_COUNT;i++){
+        设 child:Process* = &tasks[i];
+        如果(child->owner!=t->pid) 继续;
+        // 仍映射的线程栈由下面的整棵页表回收。
+        内存.清零(child,布局.大小(Process));
+    }
+    返回 release_space(t);
+};
+声明 start_thread(entry:usize,arg:usize)->u64 {
+    如果(running->owner!=0 || entry<USER_BASE || entry>=USER_BASE+0x3c0000 ||
+       (*user_leaf(running,(entry-USER_BASE)/PAGE_BYTES)&(PTE_NX|7))!=5) 返回 CALL_ERROR;
+    usize i=SERVICE_COUNT;
+    假如(i<TASK_COUNT && (tasks[i].root!=0 || tasks[i].owner!=0)){i++;}
+    如果(i==TASK_COUNT) 返回 LIMIT_EXCEEDED;
+    设 t:Process* = &tasks[i];
+    内存.清零(t,布局.大小(Process));
+    t->pid=i+1;t->owner=running->pid;t->image=running->image;
+    t->root=running->root;t->leaf=running->leaf;t->high_leaf=running->high_leaf;
+    t->stack_index=1011-(i-SERVICE_COUNT)*5;
+    循环(usize j=0;j<4;j++){
+        设 pte:u64* = user_leaf(t,t->stack_index+j);
+        usize addr=page_alloc();
+        如果(addr==0){drop_thread(t);内存.清零(t,布局.大小(Process));返回 CALL_ERROR;}
+        *pte=addr|RAM_RW|5;t->pages++;
+    }
+    t->context.ip=entry;t->context.rcx=arg;
+    t->context.sp=USER_BASE+(t->stack_index+4)*PAGE_BYTES-40;
+    t->context.cs=USER_CS;t->context.ss=USER_SS;t->context.flags=0x202;
+    t->state=READY;
+    返回 t->pid;
+};

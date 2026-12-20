@@ -1,0 +1,17 @@
+声明 pci_read(slot:u32,reg:u32)->u32 {
+    不安全 {
+        硬件.写端口32(0xcf8,0x80000000|(slot<<11)|reg);
+        返回 硬件.读端口32(0xcfc);
+    }
+};
+声明 pci_enable(slot:u32)->void {
+    不安全 {
+        硬件.写端口32(0xcf8,0x80000004|(slot<<11));
+        硬件.写端口16(0xcfc,u16(硬件.读端口16(0xcfc)|0x405));
+    }
+};
+声明 pci_port(slot:u32,reg:u32)->u16 {
+    u32 bar=pci_read(slot,reg);
+    如果((bar&3)!=1 || bar<0x1000 || bar>0xff01) 返回 0;
+    返回 u16(bar&0xfffc);
+};

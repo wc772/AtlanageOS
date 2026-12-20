@@ -1,0 +1,29 @@
+// AOS 原生应用模板。构建时把编译器产生的代码放入预留区，装载时只读、可执行。
+导入.文件("../runtime/app.at");
+导入.文件("atmath.at");
+导入.文件("build_api.at");
+usize helpers[16];
+声明 print_char(c:u8)->void {print_bytes(&c,1);};
+裸函数 声明 compiled_body(table:usize*,slots:i64*)->void {
+    汇编(".ascii \"AOSBODY1\"\n.fill 65528,1,0xcc");
+};
+入口 不返回 声明 native_main()->void {
+    helpers[0]=usize(&print_int);
+    helpers[1]=usize(&print_bytes);
+    helpers[2]=usize(&print_char);
+    helpers[3]=usize(&math_error);
+    helpers[4]=usize(&checked_value);
+    helpers[5]=usize(&checked_index);
+    helpers[6]=usize(&next_frame);
+    helpers[7]=usize(&checked_math);
+    helpers[8]=usize(&unsigned_print);
+    helpers[9]=usize(&clear_slots);
+    helpers[10]=usize(&build_input);
+    helpers[11]=usize(&build_emit);
+    helpers[12]=usize(&build_patch);
+    helpers[13]=usize(&build_load);
+    helpers[14]=usize(&build_store);
+    helpers[15]=usize(&build_finish);
+    compiled_body(helpers,workspace);
+    terminate(0);
+};

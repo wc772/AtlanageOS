@@ -1,0 +1,93 @@
+// 文本管道只捕获内建命令，所有阶段成功后才提交目标文件。
+TextFile output_file;
+usize used_bytes=0;
+bool collecting=假,overflowed=假;
+声明 filter_lines(pattern:u8*)->void {
+    usize len=word_length(pattern),out=0,start=0;
+    设 data:u8* = output_file.text;
+    假如(start<used_bytes){
+        usize end=start;假如(end<used_bytes && data[end]!=10){end++;}
+        bool keep=假;
+        循环(usize i=start;i+len<=end;i++){
+            usize k=0;假如(k<len && data[i+k]==pattern[k]){k++;}
+            如果(k==len){keep=真;跳出;}
+        }
+        如果(end<used_bytes) end++;
+        如果(keep){内存.移动(data+out,data+start,end-start);out+=end-start;}
+        start=end;
+    }
+    used_bytes=out;
+};
+声明 stage_filter(stage:u8*)->bool {
+    设 arg:u8* = split_arg(stage);
+    如果(matches(stage,转换(u8*,"grep")) && *arg!=0){filter_lines(arg);返回 真;}
+    bool upper_case=matches(stage,转换(u8*,"upper"));
+    如果(*arg!=0 || (!upper_case && !matches(stage,转换(u8*,"lower")))) 返回 假;
+    循环(usize i=0;i<used_bytes;i++){
+        u8 c=output_file.text[i];
+        如果(upper_case && c>=97 && c<=122) output_file.text[i]=u8(c-32);
+        如果(!upper_case && c>=65 && c<=90) output_file.text[i]=u8(c+32);
+    }
+    返回 真;
+};
+声明 pipeline(line:u8*)->void {
+    设 first:u8* = skip_blanks(line);
+    设 arg:u8* = first;
+    假如(*arg!=0 && *arg!=32){arg++;}
+    如果(*arg==0){command(first);返回;}
+    *arg=0;
+    bool cat=matches(first,转换(u8*,"cat"));
+    bool source=cat || matches(first,转换(u8*,"echo")) || matches(first,转换(u8*,"ls")) ||
+        matches(first,转换(u8*,"history")) || matches(first,转换(u8*,"pwd")) || matches(first,转换(u8*,"ps"));
+    *arg=32;
+    如果(!source){command(first);返回;}
+    usize parts[12];
+    usize count=0;
+    设 target:u8* = 空;
+    bool append_mode=假;
+    设 start:u8* = first;
+    循环(usize j=0;arg[j]!=0;j++){
+        设 pos:u8* = arg+j;
+        如果((*pos!=124 && *pos!=62) || *(pos-1)!=32) 继续;
+        设 end:u8* = pos;
+        假如(end>start && *(end-1)==32){end--;}
+        如果(end<=start || count>=12){say(转换(u8*,"Invalid pipeline\n"));返回;}
+        *end=0;
+        如果(*pos==62){
+            append_mode=pos[1]==62;
+            如果(append_mode) pos++;
+            target=skip_blanks(pos+1);
+            如果(*target==0 || *split_arg(target)!=0){say(转换(u8*,"Expected one output file\n"));返回;}
+            跳出;
+        }
+        start=skip_blanks(pos+1);parts[count++]=usize(start);
+    }
+    如果(count==0 && target==空){command(first);返回;}
+    内存.清零(&output_file,布局.大小(TextFile));used_bytes=0;overflowed=假;
+    如果(cat){
+        如果(*arg==0 || !path_arg(output_file.name,skip_blanks(arg))){result_text(BAD_NAME);返回;}
+        u64 n=request(SYS_READ,usize(&output_file),0);
+        如果(n>TEXT_BYTES){result_text(n);返回;}
+        used_bytes=usize(n);
+    } 否则 {
+        collecting=真;command(first);collecting=假;
+        如果(overflowed){result_text(LIMIT_EXCEEDED);返回;}
+    }
+    循环(usize i=0;i<count;i++){
+        如果(!stage_filter(转换(u8*,parts[i]))){say(转换(u8*,"Expected grep TEXT, upper or lower\n"));返回;}
+    }
+    如果(target==空){
+        emit(output_file.text,used_bytes);
+        如果(used_bytes!=0 && output_file.text[used_bytes-1]!=10) say(转换(u8*,"\n"));
+        返回;
+    }
+    内存.清零(output_file.name,NAME_BYTES);
+    如果(!path_arg(output_file.name,target)){result_text(BAD_NAME);返回;}
+    如果(append_mode){
+        内存.复制(stream.name,output_file.name,NAME_BYTES);
+        stream.addr=usize(output_file.text);stream.offset=0;stream.length=u32(used_bytes);
+        u64 r=request(SYS_STREAM,usize(&stream),2);
+        如果(r<=MAX_FILE_BYTES) r=0;
+        result_text(r);
+    } 否则 result_text(request(SYS_WRITE,usize(&output_file),used_bytes));
+};

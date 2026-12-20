@@ -1,0 +1,94 @@
+// x64 UEFI：只声明实际使用的协议前缀，保留未用的表项。
+预处理.有 EFI_INVALID_PARAMETER 0x8000000000000002
+预处理.有 EFI_BUFFER_TOO_SMALL 0x8000000000000005
+预处理.有 EFI_LOADER_CODE 1
+预处理.有 EFI_LOADER_DATA 2
+
+C结构 Guid { a:u32; b:u16; c:u16; d:u8[8]; };
+Guid loaded_guid=[0x5b1b31a1,0x9562,0x11d2,[0x8e,0x3f,0,0xa0,0xc9,0x69,0x72,0x3b]];
+Guid fs_guid=[0x964e5b22,0x6459,0x11d2,[0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b]];
+Guid gop_guid=[0x9042a9de,0x23dc,0x4a38,[0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a]];
+
+调用约定(efiapi) 函数指针 AllocatePages(u32,u32,usize,usize*)->u64;
+调用约定(efiapi) 函数指针 FreePages(usize,usize)->u64;
+调用约定(efiapi) 函数指针 FreePool(p)->u64;
+调用约定(efiapi) 函数指针 GetMemoryMap(usize*,p,usize*,usize*,u32*)->u64;
+调用约定(efiapi) 函数指针 TimerNotify(p,p)->void;
+调用约定(efiapi) 函数指针 CreateEvent(u32,usize,TimerNotify,p,p*)->u64;
+调用约定(efiapi) 函数指针 SetTimer(p,u32,u64)->u64;
+调用约定(efiapi) 函数指针 CloseEvent(p)->u64;
+调用约定(efiapi) 函数指针 Stall(usize)->u64;
+调用约定(efiapi) 函数指针 HandleProtocol(p,Guid*,p*)->u64;
+调用约定(efiapi) 函数指针 LocateProtocol(Guid*,p,p*)->u64;
+调用约定(efiapi) 函数指针 ExitBootServices(p,usize)->u64;
+调用约定(efiapi) 函数指针 SetWatchdog(usize,u64,usize,p)->u64;
+C结构 BootServices {
+    prefix:u8[40];
+    alloc:AllocatePages;
+    free_pages:FreePages;
+    get_map:GetMemoryMap;
+    allocate_pool:p;
+    free_pool:FreePool;
+    create_event:CreateEvent;
+    set_timer:SetTimer;
+    unused_events:p[2];
+    close_event:CloseEvent;
+    unused1:p[4];
+    handle:HandleProtocol;
+    unused2:p[9];
+    exit_boot:ExitBootServices;
+    monotonic:p;
+    stall:Stall;
+    watchdog:SetWatchdog;
+    unused4:p[7];
+    locate:LocateProtocol;
+};
+C结构 Configuration { guid:Guid; table:u8*; };
+C结构 SystemTable { prefix:u8[96]; boot:BootServices*; count:usize; configuration:Configuration*; };
+C结构 LoadedImage { prefix:u8[24]; device:p; };
+
+调用约定(efiapi) 函数指针 OpenVolume(FileSystem*,File**)->u64;
+调用约定(efiapi) 函数指针 FileOpen(File*,File**,u16*,u64,u64)->u64;
+调用约定(efiapi) 函数指针 FileClose(File*)->u64;
+调用约定(efiapi) 函数指针 FileRead(File*,usize*,p)->u64;
+调用约定(efiapi) 函数指针 FileTell(File*,u64*)->u64;
+调用约定(efiapi) 函数指针 FileSeek(File*,u64)->u64;
+C结构 FileSystem { revision:u64; open_volume:OpenVolume; };
+C结构 File {
+    revision:u64;
+    open:FileOpen;
+    close:FileClose;
+    remove:p;
+    read:FileRead;
+    write:p;
+    tell:FileTell;
+    seek:FileSeek;
+};
+
+C结构 ModeInfo {
+    version:u32; width:u32; height:u32; format:u32;
+    masks:u32[4]; stride:u32;
+};
+C结构 GopMode {
+    count:u32; current:u32; info:ModeInfo*; info_bytes:usize;
+    base:usize; bytes:usize;
+};
+调用约定(efiapi) 函数指针 GopQuery(Gop*,u32,usize*,ModeInfo**)->u64;
+调用约定(efiapi) 函数指针 GopSet(Gop*,u32)->u64;
+C结构 Gop { query:GopQuery; set_mode:GopSet; blt:p; mode:GopMode*; };
+
+编译期断言(布局.大小(Guid)==16);
+编译期断言(布局.偏移(SystemTable,boot)==96);
+编译期断言(布局.偏移(BootServices,get_map)==56);
+编译期断言(布局.偏移(BootServices,create_event)==80);
+编译期断言(布局.偏移(BootServices,set_timer)==88);
+编译期断言(布局.偏移(BootServices,close_event)==112);
+编译期断言(布局.偏移(BootServices,handle)==152);
+编译期断言(布局.偏移(BootServices,exit_boot)==232);
+编译期断言(布局.偏移(BootServices,stall)==248);
+编译期断言(布局.偏移(BootServices,watchdog)==256);
+编译期断言(布局.偏移(BootServices,locate)==320);
+编译期断言(布局.偏移(LoadedImage,device)==24);
+编译期断言(布局.偏移(File,seek)==56);
+编译期断言(布局.偏移(GopMode,base)==24);
+编译期断言(布局.偏移(ModeInfo,stride)==32);

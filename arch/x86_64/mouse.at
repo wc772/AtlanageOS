@@ -1,0 +1,54 @@
+声明 ps2_write(port:u16,value:u8)->bool {
+    不安全 {
+        循环(u32 n=0;n<65536;n++){
+            如果((硬件.读端口8(0x64)&2)==0){
+                硬件.写端口8(port,value);
+                返回 真;
+            }
+            硬件.暂停();
+        }
+    }
+    返回 假;
+};
+
+声明 ps2_reply(aux:bool)->u32 {
+    不安全 {
+        循环(u32 n=0;n<65536;n++){
+            u8 status=硬件.读端口8(0x64);
+            如果((status&1)!=0){
+                u8 data=硬件.读端口8(0x60);
+                如果((status&0xc0)==0 && ((status&32)!=0)==aux) 返回 data;
+            }
+            硬件.暂停();
+        }
+    }
+    返回 256;
+};
+
+声明 mouse_init()->bool {
+    如果(!ps2_write(0x64,0xa8) || !ps2_write(0x64,0x20)) 返回 假;
+    u32 mode=ps2_reply(假);
+    如果(mode>255 || !ps2_write(0x64,0x60) || !ps2_write(0x60,u8((mode&0xdf)|2))) 返回 假;
+    // 恢复三字节数据包，再打开报告。
+    返回 ps2_write(0x64,0xd4) && ps2_write(0x60,0xff) &&
+         ps2_reply(真)==0xfa && ps2_reply(真)==0xaa && ps2_reply(真)==0 &&
+         ps2_write(0x64,0xd4) && ps2_write(0x60,0xf4) && ps2_reply(真)==0xfa;
+};
+
+u8 mouse_packet[3];
+u32 mouse_index=0;
+声明 decode_pointer(data:u8)->u64 {
+    如果(mouse_index==0 && (data&8)==0) 返回 0;
+    mouse_packet[mouse_index++]=data;
+    如果(mouse_index!=3) 返回 0;
+    mouse_index=0;
+    u8 buttons=mouse_packet[0];
+    如果((buttons&0xc0)!=0) 返回 0;
+    i32 dx=mouse_packet[1],dy=mouse_packet[2];
+    如果((buttons&16)!=0) dx-=256;
+    如果((buttons&32)!=0) dy-=256;
+    u64 event=EV_POINTER;
+    如果((buttons&1)!=0) event|=EV_LEFT_DOWN;
+    如果((buttons&2)!=0) event|=EV_RIGHT_DOWN;
+    返回 event|(u64(u16(dx))<<16)|(u64(u16(-dy))<<32);
+};

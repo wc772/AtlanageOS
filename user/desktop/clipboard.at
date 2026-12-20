@@ -1,0 +1,73 @@
+u8 recent_text[6][2048];
+u32 recent_size[6],recent_head=0,recent_count=0,clip_row=0;
+声明 remember_clip()->void {
+    如果(clip_bytes<=0 || clip_bytes>2048) 返回;
+    如果(recent_count!=0 && recent_size[recent_head]==u32(clip_bytes)){
+        i32 j=0;
+        假如(j<clip_bytes && clip_text[j]==recent_text[recent_head][j]){j++;}
+        如果(j==clip_bytes) 返回;
+    }
+    recent_head=(recent_head+1)%6;
+    recent_size[recent_head]=u32(clip_bytes);
+    内存.复制(recent_text[recent_head],clip_text,usize(clip_bytes));
+    如果(recent_count<6) recent_count++;
+};
+声明 paste_recent(index:u32)->void {
+    如果(index>=recent_count) 返回;
+    u32 slot=(recent_head+6-index)%6;
+    clip_bytes=i32(recent_size[slot]);
+    内存.复制(clip_text,recent_text[slot],usize(clip_bytes));
+    show_panel(0);
+    设 edit:A3输入框* = ime_editor();
+    如果(edit!=空 && !A3_输入框按键(edit,KEY_PASTE)) notify(NOTICE_FAILED);
+};
+声明 clip_key(key:u64)->void {
+    如果(key==KEY_DELETE){
+        recent_count=0;clip_bytes=0;clip_row=0;
+        内存.清零(recent_text,6*2048);内存.清零(clip_text,16384);redraw();返回;
+    }
+    如果(key==8){show_panel(0);返回;}
+    如果(recent_count==0) 返回;
+    如果(key==KEY_DOWN || key==9) clip_row=(clip_row+1)%recent_count;
+    如果(key==KEY_UP) clip_row=(clip_row+recent_count-1)%recent_count;
+    如果(key==10) paste_recent(clip_row);
+    如果(key>=49 && key<=54) paste_recent(u32(key-49));
+    redraw();
+};
+声明 clip_panel(click:bool)->void {
+    i32 w=lower(426,canvas_w-14),count=upper(1,i32(recent_count));
+    i32 step=lower(52,(canvas_h-94)/count),h=76+step*count;
+    A3矩形 panel=[(canvas_w-w)/2,(canvas_h-h)/2-slide,w,h];
+    i32 x=panel.x+14,top=panel.y+h-44;
+    如果(click && !A3_命中(&panel,pointer_x,pointer_y)){show_panel(0);返回;}
+    如果(!click){
+        surface(&panel,16,1);
+        A3_标签(x+6,top,local_label(转换(u8*,"剪贴板历史"),转换(u8*,"Clipboard")));
+        如果(recent_count==0) A3_标签(x+8,top-52,local_label(转换(u8*,"暂无记录"),转换(u8*,"No history")));
+    }
+    如果(action(panel.x+w-102,top-5,84,local_label(转换(u8*,"清空"),转换(u8*,"Clear")),40,click)){clip_key(KEY_DELETE);返回;}
+    循环(u32 i=0;i<recent_count;i++){
+        A3矩形 cell=[x,top-18-(i32(i)+1)*step,w-28,step-5];
+        如果(click){
+            如果(A3_命中(&cell,pointer_x,pointer_y)){paste_recent(i);返回;}
+            继续;
+        }
+        i32 edge=1;如果(clip_row==i) edge=2;
+        A3_边框(&cell,8,edge);
+        i32 y=cell.y+cell.h/2-12;
+        decimal(x+26,y,i+1);
+        u32 slot=(recent_head+6-i)%6;
+        设 src:u8* = recent_text[slot];
+        i32 n=i32(recent_size[slot]),pos=0,width=0;
+        u8 line[112];
+        假如(pos<n && pos<108){
+            i32 bytes=UTF8_长度(src+pos,n-pos);
+            width+=10*lower(bytes,2);
+            如果(width>w-92) 跳出;
+            如果(src[pos]<32) line[pos]=32;
+            否则 内存.复制(line+pos,src+pos,usize(bytes));
+            pos+=bytes;
+        }
+        line[pos]=0;A3_标签(x+46,y,line);
+    }
+};

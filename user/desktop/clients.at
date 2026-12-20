@@ -1,0 +1,76 @@
+// 只复制值快照。动态应用不持有桌面的地址，也不取得其它窗口的输入。
+AppPanel panels[7];
+u64 seen_panels=0;
+u8 panel_names[7][24];
+声明 panel_for(id:u32)->u32 {
+    如果(id<PACKAGE_BASE || id>=CATALOG_END || !installed(id)) 返回 id;
+    设 name:u8* = files.items[id-PACKAGE_BASE].name;
+    循环(u32 i=0;i<7;i++){
+        如果(!apps[CATALOG_END+i].opened) 继续;
+        usize j=0;
+        假如(j<24 && name[j]==panel_names[i][j]){
+            如果(name[j]==0) 返回 CATALOG_END+i;
+            j++;
+        }
+    }
+    返回 id;
+};
+声明 dock_item(id:u32)->bool {
+    如果(id>=CATALOG_END && apps[id].opened){
+        循环(u32 j=PACKAGE_BASE;j<CATALOG_END;j++){
+            如果(pinned(j) && panel_for(j)==id) 返回 假;
+        }
+    }
+    返回 pinned(id) || apps[id].opened;
+};
+声明 sync_panels()->void {
+    u64 version=request(SYS_PANEL,0,0);
+    如果(version==seen_panels) 返回;
+    seen_panels=version;
+    refresh_app(TASKS);
+    循环(u32 i=0;i<TASK_COUNT-SERVICE_COUNT;i++){
+        u32 id=CATALOG_END+i;
+        设 page:AppPanel* = &panels[i];
+        u64 before=page->token;
+        如果(request(SYS_PANEL,usize(page),SERVICE_COUNT+i+1)!=0) 继续;
+        如果(page->token==before) 继续;
+        如果(page->token==0){
+            如果(apps[id].opened){
+                如果(id==active){resizing=假;dragging=假;pressed=-1;}
+                detach(id);apps[id].opened=假;apps[id].minimized=假;
+                refocus();redraw();
+            }
+            继续;
+        }
+        如果(before==0 || !apps[id].opened){
+            内存.复制(panel_names[i],machine.items[SERVICE_COUNT+i].name,24);
+            apps[id].name=panel_names[i];apps[id].label_w=100;
+            i32 w=lower(400,canvas_w-12),h=lower(318,canvas_h-BAR-8);
+            A3_矩形(&windows[id],(canvas_w-w)/2,(canvas_h+BAR-h)/2,w,h);
+            snapped[id]=0;launch(id);redraw();
+        } 否则 invalidate(id);
+    }
+};
+声明 client_panel(id:u32,click:bool)->void {
+    设 page:AppPanel* = &panels[id-CATALOG_END];
+    设 w:A3矩形* = &windows[id];
+    i32 left=w->x+(w->w-360)/2,bottom=w->y+(w->h-286)/2;
+    循环(u32 i=0;i<page->count;i++){
+        u32 k=i;如果(click) k=page->count-1-i;
+        设 item:PanelItem* = &page->items[k];
+        i32 x=left+i32(item->x),y=bottom+i32(item->y);
+        如果(x<w->x+2 || x+i32(item->width)>w->x+w->w-2 ||
+           y<w->y+2 || y+34>w->y+w->h-52) 继续;
+        i32 width=0;
+        循环(usize j=0;item->label[j]!=0;j++){
+            如果(item->label[j]<128) width+=10;
+            又如果((item->label[j]&192)!=128) width+=20;
+        }
+        如果(width>i32(item->width)-4) 继续;
+        如果(item->kind==1){
+            如果(action(x,y,i32(item->width),item->label,width,click)){
+                request(SYS_ACTION,page->token,k+1);返回;
+            }
+        } 又如果(!click) A3_标签(x,y,item->label);
+    }
+};

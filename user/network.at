@@ -1,0 +1,373 @@
+// Ashell 内的单请求 IPv4 客户端。接收缓冲区按帧长、IPv4 长度和传输层长度逐层收窄。
+u8 rx[1514],tx[1514],mac[6],neighbor[6];
+u32 ip=0,router=0,resolver=0,netmask=0,xid=0;
+u64 lease_end=0;
+u32 packet_id=0;
+导入.文件("tls.at");
+BrowserPage web_page;
+bool browsing=假;
+
+声明 browser_url()->void {
+    设 host:u8* = web_page.url;
+    设 scheme:u8* = 转换(u8*,"http://");
+    usize i=0;
+    假如(i<7 && host[i]==scheme[i]){i++;}
+    如果(i==7) host+=7;
+    否则 {
+        设 secure:u8* = 转换(u8*,"https://");i=0;
+        假如(i<8 && host[i]==secure[i]){i++;}
+        如果(i==8){host+=8;encrypted=真;}
+    }
+    设 end:u8* = host;
+    假如(*end!=0 && *end!=47 && *end!=58){
+        u8 c=*end;
+        如果(!((c>=97 && c<=122) || (c>=65 && c<=90) || (c>=48 && c<=57) || c==46 || c==45)){
+            say(转换(u8*,"Invalid host"));返回;
+        }
+        end++;
+    }
+    如果(host==end){say(转换(u8*,"Enter an HTTP address"));返回;}
+    usize port=80;如果(encrypted) port=443;
+    设 start:u8* = end;
+    如果(*end==58){
+        end++;
+        设 number:u8* = end;
+        假如(*end!=0 && *end!=47){end++;}
+        u8 prev=*end;*end=0;port=decimal_number(number,65535);*end=prev;
+        如果(port==0 || port>65535){say(转换(u8*,"Invalid port"));返回;}
+    }
+    u8 path[256];
+    内存.复制(path,end,word_length(end)+1);*start=0;
+    如果(request(SYS_NET,usize(mac),0)!=0){say(转换(u8*,"Network unavailable"));返回;}
+    如果((ip==0 || net_time()>=lease_end) && !dhcp()){say(转换(u8*,"DHCP failed"));返回;}
+    如果(!http_get(host,path,u32(port))) say(转换(u8*,"HTTP request failed"));
+};
+声明 browser_request()->void {
+    如果(request(SYS_BROWSER,usize(&web_page),2)!=0) 返回;
+    web_page.length=0;web_page.link_count=0;内存.清零(web_page.links[0],4096);browsing=真;
+    encrypted=假;browser_url();encrypted=假;
+    browsing=假;
+    request(SYS_BROWSER,usize(&web_page),3);
+};
+
+声明 be16(b:u8*)->u32 {返回 u32(b[0])*256+b[1];};
+声明 be32(b:u8*)->u32 {返回 (be16(b)<<16)|be16(b+2);};
+声明 put16(b:u8*,v:u32)->void {b[0]=u8(v>>8);b[1]=u8(v);};
+声明 put32(b:u8*,v:u32)->void {put16(b,v>>16);put16(b+2,v);};
+声明 checksum(b:u8*,n:u32,total:u32)->u32 {
+    假如(n>=2){total+=be16(b);b+=2;n-=2;}
+    如果(n!=0) total+=u32(*b)*256;
+    假如(total>65535){total=(total&65535)+(total>>16);}
+    返回 total^65535;
+};
+声明 net_time()->u64 {返回 request(SYS_TICKS,0,0);};
+声明 ether(dst:u8*,kind:u32)->void {
+    内存.清零(tx,1514);
+    内存.复制(tx,dst,6);内存.复制(tx+6,mac,6);
+    put16(tx+12,kind);
+};
+声明 arp_message(target:u32,reply:bool)->bool {
+    ether(neighbor,0x806);
+    put32(tx+14,0x10800);put16(tx+18,0x604);put16(tx+20,1);
+    内存.复制(tx+22,mac,6);put32(tx+28,ip);
+    如果(reply){put16(tx+20,2);内存.复制(tx+32,rx+22,6);内存.复制(tx,rx+22,6);}
+    否则 内存.填充(tx,255,6);
+    put32(tx+38,target);
+    返回 request(SYS_NET,usize(tx),42)==0;
+};
+声明 recv_frame(deadline:u64,proto:u32,arp:u32)->u32 {
+    假如(net_time()<deadline){
+        usize n=request(SYS_NET,usize(rx),1);
+        如果(n==CALL_ERROR) 返回 0;
+        如果(n==0){request(SYS_SLEEP,1,0);继续;}
+        如果(be16(rx+12)==0x806 && n>=42 && be32(rx+14)==0x10800 &&
+           be16(rx+18)==0x604 && be32(rx+38)==ip && ip!=0){
+            如果(be16(rx+20)==1) arp_message(be32(rx+28),真);
+            如果(arp!=0 && be16(rx+20)==2 && be32(rx+28)==arp){
+                内存.复制(neighbor,rx+22,6);返回 1;
+            }
+        }
+        如果(arp!=0 || n<42 || be16(rx+12)!=0x800 || rx[14]!=69 || rx[23]!=proto ||
+           (be16(rx+20)&0x3fff)!=0 || checksum(rx+14,20,0)!=0) 继续;
+        u32 bytes=be16(rx+16);
+        如果(bytes<28 || bytes+14>n || (ip!=0 && be32(rx+30)!=ip)) 继续;
+        bytes-=20;
+        如果(proto==17 && be16(rx+38)!=bytes) 继续;
+        如果((proto==6 || be16(rx+40)!=0) &&
+           checksum(rx+34,bytes,proto+bytes+(65535-checksum(rx+26,8,0)))!=0) 继续;
+        返回 bytes;
+    }
+    返回 0;
+};
+声明 resolve_arp(target:u32)->bool {
+    如果((target&netmask)!=(ip&netmask)) target=router;
+    返回 target!=0 && arp_message(target,假) && recv_frame(net_time()+100,0,target)==1;
+};
+声明 outbound(target:u32,proto:u32,n:u32)->bool {
+    tx[14]=69;put16(tx+16,n+20);put16(tx+18,packet_id++);
+    tx[22]=64;tx[23]=u8(proto);put32(tx+26,ip);put32(tx+30,target);
+    put16(tx+24,checksum(tx+14,20,0));
+    u32 check=checksum(tx+34,n,proto+n+(65535-checksum(tx+26,8,0)));
+    如果(proto==6) put16(tx+50,check);
+    否则 {如果(check==0) check=65535;put16(tx+40,check);}
+    返回 request(SYS_NET,usize(tx),n+34)==0;
+};
+声明 udp_send(target:u32,src:u32,dst:u32,n:u32)->bool {
+    put16(tx+34,src);put16(tx+36,dst);put16(tx+38,n+8);
+    返回 outbound(target,17,n+8);
+};
+
+声明 dhcp()->bool {
+    ip=0;router=0;resolver=0;netmask=0;
+    xid=u32(net_time())^0xa0531531;
+    u32 offer=0,server=0,lifetime=60;
+    循环(u32 step=1;step<=3;step+=2){
+        内存.填充(neighbor,255,6);ether(neighbor,0x800);
+        设 pdu:u8* = tx+42;
+        put32(pdu,0x1010600);put32(pdu+4,xid);pdu[10]=128;
+        内存.复制(pdu+28,mac,6);put32(pdu+236,0x63825363);
+        pdu[240]=53;pdu[241]=1;pdu[242]=u8(step);
+        pdu[243]=55;pdu[244]=3;pdu[245]=1;pdu[246]=3;pdu[247]=6;
+        pdu[248]=255;
+        如果(step==3){
+            put16(pdu+248,0x3204);put32(pdu+250,offer);
+            put16(pdu+254,0x3604);put32(pdu+256,server);
+            pdu[260]=255;
+        }
+        如果(!udp_send(0xffffffff,68,67,300)) 返回 假;
+        u64 until=net_time()+160;
+        bool accepted=假;
+        假如(net_time()<until){
+            u32 n=recv_frame(until,17,0);
+            如果(n==0) 跳出;
+            pdu=rx+42;
+            如果(n<249 || be32(rx+34)!=0x00430044 || be32(pdu)!=0x2010600 ||
+               be32(pdu+4)!=xid || be32(pdu+236)!=0x63825363 ||
+               be32(pdu+28)!=be32(mac) || be16(pdu+32)!=be16(mac+4)) 继续;
+            u32 at=240,kind=0,from=0,mask=0,gw=0,dns=0;
+            假如(at<n-8){
+                u32 option=pdu[at++];
+                如果(option==255) 跳出;
+                如果(option==0) 继续;
+                如果(at>=n-8) 返回 假;
+                u32 len=pdu[at++];
+                如果(at+len>n-8) 返回 假;
+                如果(option==53 && len==1) kind=pdu[at];
+                如果(len>=4){
+                    u32 value=be32(pdu+at);
+                    如果(option==54) from=value;
+                    如果(option==1) mask=value;
+                    如果(option==3) gw=value;
+                    如果(option==6) dns=value;
+                    如果(option==51) lifetime=value;
+                }
+                at+=len;
+            }
+            如果(step==1 && kind==2 && from!=0){offer=be32(pdu+16);server=from;}
+            又如果(step!=3 || kind!=5 || server!=from || offer!=be32(pdu+16)) 继续;
+            如果(gw!=0) router=gw;
+            如果(mask!=0) netmask=mask;
+            如果(dns!=0) resolver=dns;
+            accepted=offer!=0;
+            跳出;
+        }
+        如果(!accepted) 返回 假;
+    }
+    如果(netmask==0 || lifetime==0) 返回 假;
+    ip=offer;lease_end=net_time()+u64(lifetime)*90;
+    返回 真;
+};
+
+声明 show_ip(value:u32)->void {
+    循环(i32 j=24;j>=0;j-=8){
+        print_int(i64((value>>j)&255));
+        如果(j!=0) say(转换(u8*,"."));
+    }
+};
+声明 parse_ip(name:u8*)->u32 {
+    u32 value=0;
+    循环(u32 part=0;part<4;part++){
+        u32 v=0,len=0;
+        假如(*name>=48 && *name<=57){
+            v=v*10+(*name-48);name++;len++;
+            如果(len>3 || v>255) 返回 0;
+        }
+        如果(len==0 || (part<3 && *name!=46) || (part==3 && *name!=0)) 返回 0;
+        value=(value<<8)|v;name++;
+    }
+    返回 value;
+};
+
+声明 dns_name(data:u8*,at:u32,n:u32)->u32 {
+    假如(at<n){
+        u32 len=data[at++];
+        如果(len==0) 返回 at;
+        如果(len>=192 && at<n) 返回 at+1;
+        如果(len>63) 返回 n;
+        at+=len;
+    }
+    返回 n;
+};
+声明 lookup_ipv4(name:u8*,server:u32,port:u32)->u32 {
+    u32 direct=parse_ip(name);
+    如果(direct!=0) 返回 direct;
+    如果(!resolve_arp(server) || word_length(name)>253) 返回 0;
+    ether(neighbor,0x800);
+    设 data:u8* = tx+42;
+    u32 id=(xid^u32(net_time()))&65535,local=49152+id%16000;
+    put16(data,id);put16(data+2,256);put16(data+4,1);
+    u32 pos=12;
+    假如(*name!=0){
+        u32 size=pos++;
+        假如(*name!=0 && *name!=46){data[pos++]=*name;name++;}
+        如果(pos-size<=1 || pos-size>64) 返回 0;
+        data[size]=u8(pos-size-1);
+        如果(*name!=0) name++;
+    }
+    pos++;put32(data+pos,0x10001);
+    u8 question[260];内存.复制(question,data+12,pos-8);
+    如果(!udp_send(server,local,port,pos+4)) 返回 0;
+    u64 until=net_time()+250;
+    假如(net_time()<until){
+        u32 n=recv_frame(until,17,0);
+        如果(n==0) 跳出;
+        data=rx+42;
+        如果(n<pos+12 || be32(rx+26)!=server || be16(rx+34)!=port || be16(rx+36)!=local ||
+           be16(data)!=id || (be16(data+2)&0xfa0f)!=0x8000 || be16(data+4)!=1) 继续;
+        循环(u32 j=0;j<pos-8;j++){如果(data[j+12]!=question[j]) 返回 0;}
+        n-=8;
+        u32 at=pos+4;
+        循环(u32 k=0;k<be16(data+6);k++){
+            at=dns_name(data,at,n);
+            如果(at+10>n) 返回 0;
+            u32 len=be16(data+at+8);
+            如果(at+10+len>n) 返回 0;
+            如果(be32(data+at)==0x10001 && len==4) 返回 be32(data+at+10);
+            at+=10+len;
+        }
+        跳出;
+    }
+    返回 0;
+};
+
+u32 remote=0,service=0,local_port=0,seq=0,ack=0;
+导入.文件("http.at");
+u8 http_query[1024],page_body[163840];
+声明 tcp_send(flags:u8,n:u32)->bool {返回 tcp_payload(flags,http_query,n);};
+声明 tcp_payload(flags:u8,data:u8*,n:u32)->bool {
+    ether(neighbor,0x800);
+    put16(tx+34,local_port);put16(tx+36,service);
+    put32(tx+38,seq);put32(tx+42,ack);
+    tx[46]=80;tx[47]=flags;put16(tx+48,8192);
+    如果(n!=0) 内存.复制(tx+54,data,n);
+    返回 outbound(remote,6,20+n);
+};
+声明 tcp_recv(until:u64)->u32 {
+    假如(net_time()<until){
+        u32 n=recv_frame(until,6,0);
+        如果(n==0) 返回 0;
+        如果(n<20 || be32(rx+26)!=remote || be16(rx+34)!=service ||
+           be16(rx+36)!=local_port || rx[46]<80 || (rx[46]>>4)*4>n) 继续;
+        如果((rx[47]&4)!=0) 返回 0;
+        如果((rx[47]&16)!=0 && be32(rx+42)==seq) 返回 n;
+    }
+    返回 0;
+};
+声明 http_exchange(name:u8*,path:u8*,port:u32)->bool {
+    usize length=word_length(path),host_len=word_length(name);
+    如果(length+host_len>850 || host_len==0 || host_len>253 || *path!=47) 返回 假;
+    循环(usize k=0;k<length;k++){如果(path[k]<33 || path[k]>126) 返回 假;}
+    循环(k=0;k<host_len;k++){
+        u8 c=name[k];
+        如果(!((c>=97 && c<=122) || (c>=65 && c<=90) || (c>=48 && c<=57) || c==46 || c==45)) 返回 假;
+    }
+    remote=lookup_ipv4(name,resolver,53);
+    如果(remote==0 || !resolve_arp(remote)) 返回 假;
+    service=port;local_port=49152+u32(net_time()%16000);
+    seq=u32(net_time()*971)^xid;ack=0;
+    如果(!tcp_send(2,0)) 返回 假;
+    seq++;
+    如果(tcp_recv(net_time()+200)==0 || (rx[47]&3)!=2) 返回 假;
+    ack=be32(rx+38)+1;
+    如果(!tcp_send(16,0)) 返回 假;
+    内存.复制(http_query,转换(u8*,"GET "),4);
+    内存.复制(http_query+4,path,length);
+    u32 bytes=u32(length+4);
+    设 middle:u8* = 转换(u8*," HTTP/1.1\r\nHost: ");
+    内存.复制(http_query+bytes,middle,word_length(middle));bytes+=u32(word_length(middle));
+    内存.复制(http_query+bytes,name,host_len);bytes+=u32(host_len);
+    如果((encrypted && port!=443) || (!encrypted && port!=80)){
+        http_query[bytes++]=58;
+        u32 scale=10000;
+        假如(scale>port){scale=scale/10;}
+        假如(scale!=0){http_query[bytes++]=u8(48+port/scale%10);scale=scale/10;}
+    }
+    设 tail:u8* = 转换(u8*,"\r\nConnection: close\r\n\r\n");
+    内存.复制(http_query+bytes,tail,word_length(tail));bytes+=u32(word_length(tail));
+    如果(encrypted) 返回 tls_exchange(name,bytes);
+    如果(!tcp_send(24,bytes)) 返回 假;
+    seq+=bytes;
+    u64 until=net_time()+1200;
+    u32 used=0;
+    bool done=假;
+    假如(net_time()<until){
+        u32 n=tcp_recv(until);
+        如果(n==0) 跳出;
+        u32 header=(rx[46]>>4)*4;
+        如果(be32(rx+38)!=ack){tcp_send(16,0);继续;}
+        u32 take=n-header;
+        如果(take>163840-used){tcp_send(20,0);返回 假;}
+        内存.复制(page_body+used,rx+34+header,take);
+        used+=take;ack+=take;
+        如果((rx[47]&1)!=0){
+            ack++;tcp_send(17,0);seq++;
+            done=真;跳出;
+        }
+        如果(take!=0) tcp_send(16,0);
+    }
+    返回 done && http_decode(used);
+};
+
+声明 net_command(cmd:u8*,arg:u8*)->bool {
+    encrypted=matches(cmd,转换(u8*,"https")) || matches(cmd,转换(u8*,"sfetch"));
+    bool handled=network_dispatch(cmd,arg);encrypted=假;返回 handled;
+};
+声明 network_dispatch(cmd:u8*,arg:u8*)->bool {
+    bool status=matches(cmd,转换(u8*,"net")),dns=matches(cmd,转换(u8*,"dns"));
+    bool get=matches(cmd,转换(u8*,"fetch")) || matches(cmd,转换(u8*,"sfetch"));
+    如果(!encrypted && !status && !dns && !get && !matches(cmd,转换(u8*,"browse"))) 返回 假;
+    如果(request(SYS_NET,usize(mac),0)!=0){say(转换(u8*,"Network unavailable\n"));返回 真;}
+    如果((ip==0 || net_time()>=lease_end || status) && !dhcp()){
+        say(转换(u8*,"DHCP failed\n"));返回 真;
+    }
+    如果(status){
+        say(转换(u8*,"IPv4 "));show_ip(ip);say(转换(u8*," gateway "));show_ip(router);
+        say(转换(u8*," DNS "));show_ip(resolver);say(转换(u8*,"\n"));返回 真;
+    }
+    设 extra:u8* = split_arg(arg);
+    设 port_text:u8* = split_arg(extra);
+    设 save:u8* = split_arg(port_text);
+    usize port=80;
+    如果(encrypted) port=443;
+    如果(dns) port=53;
+    如果(*port_text!=0) port=decimal_number(port_text,65535);
+    如果(port==0 || port>65535 || *arg==0){result_text(BAD_NAME);返回 真;}
+    如果(dns){
+        u32 server=resolver;
+        如果(*extra!=0) server=parse_ip(extra);
+        u32 result=lookup_ipv4(arg,server,u32(port));
+        如果(result==0) say(转换(u8*,"DNS failed"));
+        否则 show_ip(result);
+        say(转换(u8*,"\n"));
+    } 又如果(get){
+        如果(!path_arg(stream.name,save) || *extra!=47){say(转换(u8*,"Usage: fetch HOST /path PORT FILE\n"));返回 真;}
+        如果(!http_fetch(arg,extra,u32(port)) || http_status!=200 || payload_size==0){
+            say(转换(u8*,"Download failed\n"));返回 真;
+        }
+        stream.addr=usize(page_body+payload_start);stream.length=payload_size;stream.offset=0;
+        u64 saved=request(SYS_STREAM,usize(&stream),3);
+        如果(saved==payload_size) say(转换(u8*,"Downloaded\n"));
+        否则 result_text(saved);
+    } 又如果(!http_get(arg,extra,u32(port))) say(转换(u8*,"HTTP failed\n"));
+    返回 真;
+};

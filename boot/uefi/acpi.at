@@ -1,0 +1,33 @@
+声明 table_sum(bytes:u8*,len:usize)->bool {
+    如果(len<20 || len>1048576) 返回 假;
+    u8 sum=0;
+    循环(usize i=0;i<len;i++){sum=u8(sum+bytes[i]);}
+    返回 sum==0;
+};
+声明 facs_address(st:SystemTable*)->usize {
+    如果(st->configuration==空 || st->count>1024) 返回 0;
+    循环(usize i=0;i<st->count;i++){
+        设 config:Configuration* = &st->configuration[i];
+        如果(内存.读64(&config->guid)!=0x11d3e4f18868e871 ||
+           内存.读64(转换(u8*,&config->guid)+8)!=0x81883cc7800022bc) 继续;
+        设 rsdp:u8* = config->table;
+        如果(rsdp==空 || 内存.读64(rsdp)!=0x2052545020445352 ||
+           rsdp[15]<2 || !table_sum(rsdp,20) || !table_sum(rsdp,36)) 返回 0;
+        设 xsdt:u8* = 转换(u8*,内存.读64(rsdp+24));
+        如果(xsdt==空 || 内存.读32(xsdt)!=0x54445358) 返回 0;
+        usize length=内存.读32(xsdt+4);
+        如果(length<36 || !table_sum(xsdt,length)) 返回 0;
+        循环(usize off=36;off+8<=length;off+=8){
+            设 fadt:u8* = 转换(u8*,内存.读64(xsdt+off));
+            如果(fadt==空 || 内存.读32(fadt)!=0x50434146) 继续;
+            usize bytes=内存.读32(fadt+4);
+            如果(bytes<116 || !table_sum(fadt,bytes)) 返回 0;
+            usize addr=内存.读32(fadt+36);
+            如果(bytes>=140 && 内存.读64(fadt+132)!=0) addr=内存.读64(fadt+132);
+            如果(addr==0 || addr>=0x100000000 || addr%64!=0 ||
+               内存.读32(转换(p,addr))!=0x53434146 || 内存.读32(转换(p,addr+4))<64) 返回 0;
+            返回 addr;
+        }
+    }
+    返回 0;
+};

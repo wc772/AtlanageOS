@@ -1,0 +1,74 @@
+// 每页只存一种尺寸的小对象。单核主循环负责分配，中断处理程序不进入堆。
+C结构 Slab {
+    next:Slab*;
+    stride:usize;
+    live:usize;
+    capacity:usize;
+    used:u64[4];
+};
+编译期断言(布局.大小(Slab)==64);
+Slab* slabs=空;
+
+声明 heap_alloc(bytes:usize)->p {
+    如果(bytes==0 || bytes>2048) 返回 空;
+    usize stride=16;
+    假如(stride<bytes){stride*=2;}
+    设 s:Slab* = slabs;
+    假如(s!=空 && (s->stride!=stride || s->live==s->capacity)){s=s->next;}
+    如果(s==空){
+        s=转换(Slab*,page_alloc());
+        如果(s==空) 返回 空;
+        s->stride=stride;
+        s->capacity=(PAGE_BYTES-布局.大小(Slab))/stride;
+        s->next=slabs;
+        slabs=s;
+    }
+    循环(usize i=0;i<s->capacity;i++){
+        u64 bit=u64(1)<<(i%64);
+        如果((s->used[i/64]&bit)==0){
+            s->used[i/64]|=bit;
+            s->live++;
+            设 slot:u8* = 转换(u8*,s+1)+i*stride;
+            内存.清零(slot,stride);
+            返回 slot;
+        }
+    }
+    返回 空;
+};
+
+声明 heap_free(obj:p)->bool {
+    设 link:Slab** = &slabs;
+    假如(*link!=空){
+        设 s:Slab* = *link;
+        如果(usize(obj)/PAGE_BYTES!=usize(s)/PAGE_BYTES){
+            link=&s->next;
+            继续;
+        }
+        如果(usize(obj)<usize(s+1)) 返回 假;
+        usize offset=usize(obj)-usize(s+1),index=offset/s->stride;
+        如果(offset%s->stride!=0 || index>=s->capacity) 返回 假;
+        u64 bit=u64(1)<<(index%64);
+        如果((s->used[index/64]&bit)==0) 返回 假;
+        s->used[index/64]^=bit;
+        s->live--;
+        如果(s->live==0){
+            *link=s->next;
+            返回 page_free(usize(s));
+        }
+        返回 真;
+    }
+    返回 假;
+};
+
+声明 heap_check()->bool {
+    usize initial=free_count;
+    p a=heap_alloc(17),b=heap_alloc(32),c=heap_alloc(2048);
+    如果(a==空 || b==空 || c==空 || usize(a)%16!=0 || usize(b)!=usize(a)+32 ||
+       free_count+2!=initial || heap_alloc(2049)!=空 || heap_alloc(0)!=空) 返回 假;
+    内存.写64(a,42);
+    内存.写64(b,73);
+    如果(heap_free(转换(u8*,a)+1) || !heap_free(a) || heap_free(a)) 返回 假;
+    p reused=heap_alloc(31);
+    返回 reused==a && 内存.读64(reused)==0 && 内存.读64(b)==73 &&
+         heap_free(c) && heap_free(b) && heap_free(reused) && free_count==initial;
+};
